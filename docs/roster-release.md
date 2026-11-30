@@ -59,6 +59,30 @@ server-verified roster sign-in. Local previews do not use the live Worker.
    and CSV/Excel export. The existing CSV upload remains available with its
    approved manual leave reminder. Do not use it for a test upload.
 
+## Draft continuity rollout
+
+Keep the existing roster Document Properties, keys and disabled publishing
+flags. The new Apps Script code must be active before updating the existing
+Worker, and both must pass a read-only smoke test before deploying Pages.
+The previous frontend still signs in against the new backend during rollout.
+Verify both admin roles, session refresh, logout revocation and publishing
+denial; do not change any real team settings during smoke testing.
+
+Roster leases have an eight-hour inactivity timeout and a 24-hour absolute
+lifetime. The token is stored only in the tab session; drafts are encrypted
+on this device with a key returned to the authenticated admin, never stored
+with the draft. After a browser restart, sign in to recover the local draft.
+An already open editor can save locally while offline, but reopening requires
+access to the verified source. Shared group changes are saved immediately
+in the roster store and are not undone by the monthly grid's Undo button.
+The server rejects stale group changes and oversize configurations without
+overwriting the last saved configuration. Archived groups retain history.
+
+If rollback is needed, revert the Pages merge first, then restore the prior
+Worker revision and Apps Script Version 62 on their existing endpoints.
+Do not delete new roster properties: the previous code ignores them and
+the next rollout can recover shared group data and encrypted local drafts.
+
 ## Stage 2: proposed write window, not implemented
 
 Use the existing Apps Script project and the existing roster authorization.

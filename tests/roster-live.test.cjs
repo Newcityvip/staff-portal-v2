@@ -83,7 +83,7 @@ async function fixture({ publishing = false, fault = false, documentStore = true
       computeDigest: (algorithm, input) => [...crypto.createHash(algorithm).update(input).digest()],
       base64EncodeWebSafe: input => Buffer.from(input).toString('base64url'),
       base64DecodeWebSafe: input => [...Buffer.from(input, 'base64url')],
-      newBlob: bytes => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8') }),
+      newBlob: bytes => ({ getDataAsString: () => Buffer.from(bytes).toString('utf8'), getBytes: () => [...Buffer.from(bytes)] }),
       getUuid: () => crypto.randomUUID()
     },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: value => ({ setMimeType: () => value }) },
@@ -293,7 +293,7 @@ test('CSP scope, IP binding, token integrity, revocation and expiry deny reads',
   f.rows['10_IP_Allowlist'][1][3] = 'INACTIVE';
   assert.equal((await f.snapshot(token)).status, 403);
   f.rows['10_IP_Allowlist'][1][3] = 'ACTIVE';
-  f.advance(600000);
+  f.advance(28800000);
   assert.equal((await f.snapshot(token)).status, 401);
   assert.ok(f.reads.every(sheet => ['10_IP_Allowlist', '09_Admin_Users'].includes(sheet)));
 });
@@ -309,6 +309,63 @@ test('independent auth rejects staff and duplicate admins, rate limits bad crede
   f.advance(300000);
   f.busy();
   assert.equal((await f.send(path, data)).status, 503);
+});
+
+test('roster lease renews after activity, has an eight-hour idle limit and 24-hour cap, and can be revoked', async () => {
+  const f = await fixture(), token = await f.auth();
+  const session = (auth, action = 'refresh') => f.send('/roster/v1/session', { action }, { auth });
+  const first = await (await session(token)).json();
+  assert.equal(first.absoluteExpiresAt - first.expiresAt, 16 * 3600000);
+  f.advance(7 * 3600000);
+  const second = await (await session(token)).json();
+  assert.equal(second.expiresAt - first.expiresAt, 7 * 3600000);
+  assert.equal(second.draftKey, first.draftKey);
+  f.advance(7 * 3600000);
+  assert.equal((await session(token)).status, 200);
+  f.advance(7 * 3600000);
+  const last = await (await session(token)).json();
+  assert.equal(last.expiresAt, first.absoluteExpiresAt);
+  f.advance(3 * 3600000);
+  assert.equal((await session(token)).status, 401);
+  const next = await f.auth(), nextSession = await (await session(next)).json();
+  assert.equal(nextSession.draftKey, first.draftKey);
+  const root = await f.auth('root-admin');
+  assert.notEqual((await (await session(root)).json()).draftKey, first.draftKey);
+  assert.equal((await session(next, 'logout')).status, 200);
+  assert.equal((await f.snapshot(next)).status, 401);
+  assert.equal((await f.snapshot(root)).status, 200);
+});
+
+test('shared group config is revisioned, team-scoped and carries permanent and temporary transfers forward', async () => {
+  const f = await fixture(), root = await f.auth('root-admin'), csp = await f.auth();
+  const mutate = (auth, revision, month, change, team = 'Affiliate') =>
+    f.send('/roster/v1/config', { team, month, revision, change }, { auth });
+  const save = (name, group = '') => ({ action: 'save_group', name, group });
+  assert.equal((await mutate(csp, 0, '2027-01', save('CSP cannot edit Affiliate'))).status, 403);
+  const saved = await (await mutate(root, 0, '2027-01', save('Third Brand'))).json();
+  const custom = saved.teamConfig.groups.find(g => g.name === 'Third Brand').id;
+  assert.equal(saved.teamConfig.groups.length, 3);
+  assert.equal((await mutate(root, 0, '2027-01', save('Stale'))).status, 409);
+  assert.equal((await mutate(root, 1, '2027-01', save(' third brand '))).status, 400);
+  const transfer = (id, group, temporary) => ({ action: 'transfer', ids: [id], group, temporary });
+  assert.equal((await mutate(root, 1, '2027-01', transfer('C1', custom, false))).status, 403);
+  assert.equal((await mutate(root, 1, '2027-01', transfer('A1', custom, false))).status, 200);
+  assert.equal((await mutate(root, 2, '2027-02', transfer('A1', 'new', true))).status, 200);
+  assert.equal((await mutate(root, 3, '2027-01', { action: 'archive_group', group: custom })).status, 409);
+  const secondBrowser = await f.auth('root-admin');
+  const snapshot = async month => (await (await f.snapshot(secondBrowser, 'Affiliate', {}, month)).json());
+  const { prepareRosterSource, sourceDraft } = await import('../js/roster-source.js');
+  const { groupOf } = await import('../js/roster-model.js');
+  for (const [month, expected] of [['2026-12','unassigned'], ['2027-01',custom], ['2027-02','new'], ['2027-03',custom]]) {
+    const data = await snapshot(month);
+    const draft = sourceDraft(prepareRosterSource(data, 'Affiliate', month), ['A1']);
+    assert.equal(groupOf(draft, 'A1', month), expected);
+  }
+  assert.equal((await mutate(root, 3, '2027-03', transfer('A1', 'old', false))).status, 200);
+  const archived = await (await mutate(root, 4, '2027-03', { action: 'archive_group', group: custom })).json();
+  assert.equal(archived.teamConfig.groups.find(g => g.id === custom).archivedFrom, '2027-03');
+  assert.equal((await (await f.snapshot(csp)).json()).teamConfig.groups.length, 1);
+  assert.deepEqual(f.writes, [], 'configuration never writes schedules');
 });
 
 test('roster reads accept the shifted active flag only for named non-working rows with blank column L', async () => {
@@ -433,6 +490,86 @@ test('live browser stays disabled off the configured origin and opens a read-onl
     await browser?.close();
     server.close();
   }
+});
+
+test('live-shaped browser encrypts draft autosaves, restores after refresh and expiry, and loads shared groups in a new browser', async t => {
+  const { chromium } = require('playwright');
+  const { startPreview } = require('../scripts/roster-preview.cjs');
+  const f = await fixture(), server = await startPreview(0, '127.0.0.1', { fixture: true });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port, worker = 'https://staff-portal-api-v2.mdrobiulislam.workers.dev';
+  const browser = await chromium.launch({ headless: true, channel: process.env.PORTAL_TEST_BROWSER || 'chrome' });
+  t.after(() => browser.close());
+  const traffic = [];
+  async function openBrowser() {
+    const ctx = await browser.newContext();
+    t.after(() => ctx.close());
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(8000);
+    await page.route('**/*', async route => {
+      const req = route.request(), url = req.url();
+      if (url === base + '/js/roster-live-config.js') return route.fulfill({ contentType: 'text/javascript',
+        body: 'export const rosterLiveEnabled=true, rosterContinuityEnabled=true, rosterLiveOrigin=' + JSON.stringify(base) +
+          ', rosterWorker=' + JSON.stringify(worker) + ', rosterPublishEnabled=false;' });
+      if (url.startsWith(base)) return route.continue();
+      if (!url.startsWith(worker + '/roster/v1/')) return route.abort();
+      const headers = { 'Access-Control-Allow-Origin': base, 'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
+      if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      const path = new URL(url).pathname;
+      traffic.push(path.split('/').at(-1));
+      const upstream = await f.send(path, req.postDataJSON(), { auth: req.headers().authorization?.slice(7) });
+      return route.fulfill({ headers, status: upstream.status, json: await upstream.json() });
+    });
+    await page.goto(base + '/admin-roster-source.html?source=live');
+    return { ctx, page };
+  }
+  async function signIn(page) {
+    await page.locator('#source-month').evaluate(el => { el.value = '2027-01'; });
+    await page.getByLabel('Admin Login ID').fill('root-admin');
+    await page.getByLabel('Password').fill('fixture-pw');
+    await page.getByRole('button', { name: 'Sign In' }).click();
+  }
+  const { page, ctx } = await openBrowser();
+  await signIn(page);
+  await page.getByRole('button', { name: 'Open New Draft' }).click();
+  const editor = page.frameLocator('#source-editor iframe');
+  await editor.getByRole('button', { name: 'Brand groups' }).click();
+  await editor.getByLabel('Name', { exact: true }).fill('Shared fixture group');
+  await editor.getByRole('button', { name: 'Save group' }).click();
+  await editor.getByText('Shared team configuration saved.').waitFor();
+  await editor.getByRole('button', { name: 'Close dialog' }).click();
+  const cell = editor.locator('[data-key="A1|2027-01-03"]');
+  await ctx.setOffline(true);
+  await cell.click();
+  await editor.locator('#assignment').selectOption('AL');
+  await editor.getByRole('button', { name: 'Assign', exact: true }).click();
+  await editor.getByText(/Draft saved on this device at/).waitFor();
+  await ctx.setOffline(false);
+  const storage = await page.evaluate(() => ({ local: { ...localStorage }, tab: { ...sessionStorage } }));
+  const encrypted = Object.entries(storage.local).filter(([k]) => k.startsWith('spv2.roster.encrypted.v2.'));
+  assert.equal(encrypted.length, 2);
+  assert.doesNotMatch(JSON.stringify(encrypted), /Shared fixture group|A1\|2027-01-03|fixture-pw/);
+  assert.ok(!Object.values(storage.local).includes(storage.tab['spv2.roster.tab-session.v2']));
+  await page.reload();
+  await cell.waitFor();
+  assert.equal(await cell.textContent(), 'AL');
+  assert.equal(traffic.filter(x => x === 'login').length, 1);
+  assert.ok(traffic.includes('session'));
+  f.advance(28800001);
+  await page.reload();
+  await page.getByText(/Session ended/).waitFor();
+  await signIn(page);
+  await cell.waitFor();
+  assert.equal(await cell.textContent(), 'AL');
+  const { page: other } = await openBrowser();
+  await signIn(other);
+  await other.getByRole('button', { name: 'Open New Draft' }).click();
+  const second = other.frameLocator('#source-editor iframe');
+  await second.locator('#group option').filter({ hasText: 'Shared fixture group' }).waitFor({ state: 'attached' });
+  assert.equal(await second.locator('[data-key="A1|2027-01-03"]').textContent(), '-');
+  assert.ok(!traffic.includes('publish'));
+  assert.deepEqual(f.writes, []);
 });
 
 test('HTTPS-shaped roster editor publishes once through the parent session to the mocked Worker and Apps Script', async () => {

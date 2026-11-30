@@ -57,6 +57,7 @@ thead .name { z-index: 3; background: var(--raised); }
 .cell { width: 100%; height: 37px; padding: 0 3px; display: block; min-height: 0; border: 0; border-radius: 0; font-size: inherit; color: var(--shift, var(--muted)); }
 .cell[data-code]:not([data-code=""]) { background: color-mix(in srgb, var(--shift) 14%, var(--surface)); font-weight: 700; }
 .cell[aria-pressed=true], .cell:focus-visible { outline: 2px solid var(--cyan); outline-offset: -2px; }
+.cell { user-select: none; }
 .cell[data-locked=true] { border-top: 2px solid color-mix(in srgb, var(--shift, #a6b7c9) 60%, transparent); }
 .cell[data-source=manual-leave] { border-bottom: 2px dotted #97dfab; }
 .cell[data-source=approved] { border-bottom: 2px solid #97dfab; }

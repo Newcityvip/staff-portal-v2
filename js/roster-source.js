@@ -90,7 +90,8 @@ export function prepareRosterSource(payload, team, month, { readOnlyDraft = fals
     rows.push({ id, date, code, start, end, status, conflict });
   }
   return { team, month, teams: payload.teams, timeZone: payload.timeZone, principal: payload.principal, revision: payload.revision,
-    staff, catalog, rows, cells, issues, warnings, hasPublishedRows: rows.some(row => row.date.slice(0, 7) === month),
+    staff, catalog, rows, cells, issues, warnings, teamConfig: payload.teamConfig,
+    hasPublishedRows: rows.some(row => row.date.slice(0, 7) === month),
     usable: issues.length === 0 && catalog.some(s => s.kind === "off") && catalog.some(s => s.kind === "work") };
 }
 
@@ -99,8 +100,10 @@ export function sourceDraft(source, include = [], usePublished = true, generatio
   const selected = new Set(include);
   const people = source.staff.filter(p => !p.exclusion && selected.has(p.id));
   const { team, month, catalog, cells } = source;
-  const model = { people, groups: structuredClone(brandGroups[team]), catalogs: { [team]: catalog },
-    memberships: team === "CSP" ? people.map(p => ({ id: p.id, group: "csp", from: month })) : [],
+  const config = source.teamConfig;
+  const model = { people, groups: config ? config.groups.filter(g => !g.archivedFrom || g.archivedFrom > month).map(g => ({ ...g, team })) :
+    structuredClone(brandGroups[team]), catalogs: { [team]: catalog }, memberships: config ? structuredClone(config.memberships) :
+    team === "CSP" ? people.map(p => ({ id: p.id, group: "csp", from: month })) : [],
     drafts: {}, snapshots: [], leave: {}, leaveOrigin: "published", transitions: { [team]: [] } };
   for (const period of [previousMonth(month), month, nextMonth(month)]) {
     const draft = draftFor(model, team, period);

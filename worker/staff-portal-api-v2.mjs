@@ -7,7 +7,8 @@ const legacyCors = {
 const secretPattern = /^[a-f0-9]{64}$/i;
 const trustedIp = /^[0-9a-f:.]{3,64}$/i;
 const token = /^[A-Za-z0-9_-]{1,1024}\.[a-f0-9]{64}$/;
-const actions = new Map([["/roster/v1/login", "login"], ["/roster/v1/snapshot", "snapshot"], ["/roster/v1/publish", "publish"]]);
+const actions = new Map([["/roster/v1/login", "login"], ["/roster/v1/snapshot", "snapshot"], ["/roster/v1/publish", "publish"],
+  ["/roster/v1/session", "session"], ["/roster/v1/config", "config"]]);
 const encoder = new TextEncoder();
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -67,9 +68,9 @@ async function roster(request, env, url, io) {
     ip.toLowerCase() === "2a06:98c0:3600::103" || !trustedIp.test(ip)) return error(403);
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("Content-Type") || "")) return error(415);
   let body;
-  try { body = await boundedJson(request, operation === "publish" ? 240000 : 2048); } catch { return error(400); }
+  try { body = await boundedJson(request, operation === "publish" ? 240000 : operation === "config" ? 8192 : 2048); } catch { return error(400); }
   if (!body || typeof body !== "object" || Array.isArray(body)) return error(400);
-  const allowed = operation === "login" ? ["login_id", "password"] : ["team", "month"];
+  const allowed = operation === "login" ? ["login_id", "password"] : operation === "session" ? ["action"] : ["team", "month"];
   if (!allowed.every(k => typeof body[k] === "string")) return error(400);
   if (operation === "publish") {
     const fields = { preview: ["records", "sourceRevision", "configuration"], commit: ["records", "sourceRevision", "configuration", "id", "ticket", "acknowledged"],
@@ -77,6 +78,11 @@ async function roster(request, env, url, io) {
     if (!Object.hasOwn(fields, body.action) ||
       Object.keys(body).length !== 3 + fields[body.action].length ||
       !fields[body.action].every(k => Object.hasOwn(body, k))) return error(400);
+  } else if (operation === "session") {
+    if (Object.keys(body).length !== 1 || !["refresh", "logout"].includes(body.action)) return error(400);
+  } else if (operation === "config") {
+    if (Object.keys(body).length !== 4 || !Number.isSafeInteger(body.revision) || !body.change ||
+        typeof body.change !== "object" || Array.isArray(body.change)) return error(400);
   } else if (Object.keys(body).length !== 2) return error(400);
   if (operation === "login" && (!body.login_id.trim() || body.login_id.length > 128 ||
     !body.password || body.password.length > 256)) return error(400);
@@ -100,7 +106,7 @@ async function roster(request, env, url, io) {
         ...(result.body.state === "uncertain" ? { state: "uncertain", canRecover: result.body.canRecover === true } : {})
       }, result.status, origin);
     }
-    if (![200, 400, 401, 403, 429, 503].includes(result.status)) return error(502);
+    if (![200, 400, 401, 403, 409, 429, 503].includes(result.status)) return error(502);
     if (result.status !== 200) return error(result.status);
     if (result.body?.ok !== true) return error(502);
     return rosterResponse(result.body, 200, origin);

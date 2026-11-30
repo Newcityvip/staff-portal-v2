@@ -22,14 +22,14 @@ function uniqueRows(rows, id, onDuplicate) {
   return map;
 }
 
-export function prepareRosterSource(payload, team, month) {
+export function prepareRosterSource(payload, team, month, { readOnlyDraft = false } = {}) {
   if (!payload || payload.ok !== true || payload.team !== team || payload.month !== month || !datesFor(month).length ||
     payload.timeZone !== zones[team] || !Array.isArray(payload.teams) || !payload.teams.includes(team) ||
     typeof payload.revision !== "string" || !payload.revision || !/^[a-z0-9_-]{1,80}$/i.test(payload.principal || "") ||
     !["staff", "shifts", "schedule"].every(field => Array.isArray(payload[field]) && payload[field].every(row => row?.team === team))) {
     throw new Error("The roster source response could not be verified.");
   }
-  const issues = [], rows = [];
+  const issues = [], warnings = [], rows = [];
   const issue = (kind, date = "", staffId = "") => issues.push({ kind, date, staffId });
   if (payload.suppressedTeamConflicts !== undefined &&
     (!Number.isSafeInteger(payload.suppressedTeamConflicts) || payload.suppressedTeamConflicts < 0)) {
@@ -46,7 +46,8 @@ export function prepareRosterSource(payload, team, month) {
     const joined = clean(row.joining_date), active = upper(row.status) === "ACTIVE";
     const exclusion = excluded.has(id) ? "Explicit exclusion" : !active ? "Inactive or unknown status" :
       joined && !calendarDate(joined) ? "Unknown joining date" : joined > month + "-01" ? "Joined after month start" : "";
-    return { id, name: clean(row.full_name), login: clean(row.login_id), team, active, joined, exclusion };
+    return { id, name: clean(row.full_name), login: clean(row.login_id), team, active, joined, exclusion,
+      defaultExcluded: readOnlyDraft && id === "M00006" };
   });
   const shiftRows = uniqueRows(payload.shifts.filter(r => ["YES", "TRUE", "ACTIVE"].includes(upper(r.active))), row => upper(row.shift_code),
     code => issue("Duplicate active shift " + code));
@@ -77,11 +78,20 @@ export function prepareRosterSource(payload, team, month) {
     else if (!shift) conflict = "Unknown or inactive shift";
     else if (shift.kind === "work" ? status !== "WORKING" || time(start) !== shift.start || time(end) !== shift.end :
       !["OFF", code].includes(status) || start || end) conflict = "Published times or status differ from the source catalog";
-    if (conflict) issue(conflict, date, id); else cells[k] = code;
+    const historicalTimeDifference = readOnlyDraft && date.slice(0, 7) !== month &&
+      conflict === "Published times or status differ from the source catalog" && shift?.kind === "work" &&
+      status === "WORKING" && time(start) && time(end) && time(start) !== time(end);
+    if (historicalTimeDifference) {
+      // The draft catalog cannot represent day-specific history without changing its recorded times.
+      conflict = "Historical shift times differ; excluded from boundary calculations";
+      warnings.push({ kind: conflict, date, staffId: id });
+    } else if (conflict) issue(conflict, date, id);
+    else cells[k] = code;
     rows.push({ id, date, code, start, end, status, conflict });
   }
   return { team, month, teams: payload.teams, timeZone: payload.timeZone, principal: payload.principal, revision: payload.revision,
-    staff, catalog, rows, cells, issues, usable: issues.length === 0 && catalog.some(s => s.kind === "off") && catalog.some(s => s.kind === "work") };
+    staff, catalog, rows, cells, issues, warnings, hasPublishedRows: rows.some(row => row.date.slice(0, 7) === month),
+    usable: issues.length === 0 && catalog.some(s => s.kind === "off") && catalog.some(s => s.kind === "work") };
 }
 
 export function sourceDraft(source, include = [], usePublished = true, generationShifts) {
@@ -129,7 +139,7 @@ export function draftComparison(localCells, sourceCells, teamPeople, dates) {
   return { added, removed, changed };
 }
 
-export function createSourceReader({ request, deadline = 8000, timers = globalThis, now = Date.now }) {
+export function createSourceReader({ request, readOnlyDraft = false, deadline = 8000, timers = globalThis, now = Date.now }) {
   let last, generation = 0, running;
   return {
     get last() { return last; },
@@ -144,7 +154,7 @@ export function createSourceReader({ request, deadline = 8000, timers = globalTh
       });
       const read = Promise.resolve().then(() => request(team, month, controller.signal)).then(async response => {
         if (!response.ok) throw Object.assign(new Error("Roster read failed."), { status: response.status });
-        return prepareRosterSource(await response.json(), team, month);
+        return prepareRosterSource(await response.json(), team, month, { readOnlyDraft });
       });
       const promise = Promise.race([read, timeout]).then(source => {
         if (attempt !== generation) return null;

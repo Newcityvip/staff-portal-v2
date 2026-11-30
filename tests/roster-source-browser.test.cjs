@@ -187,6 +187,34 @@ test('desktop fixture source opens a separate editable draft and retains publish
   assert.deepEqual(errors, []);
 });
 
+test('unpublished December with historical time warnings opens a populated editor and excludes the test account by default', async t => {
+  const { page, base, errors, external } = await setup(t, { readSource: (team, month) => {
+    const raw = fixtureRows(team, month);
+    raw.staff.push({ ...raw.staff[0], staff_id: 'M00006', full_name: 'Test account' });
+    raw.schedule = raw.schedule.filter(row => row.schedule_month !== month);
+    raw.schedule.find(row => row.schedule_month === '2027-01').end_time = '01:30:00';
+    return raw;
+  } }, 1280);
+  await page.goto(base + 'admin-roster-source.html?team=Affiliate&month=2026-12');
+  await page.getByText(/No schedule has been published for this month/).waitFor();
+  await page.getByText(/historical shift times that differ/).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Open Published Copy' }).isDisabled(), true);
+  assert.equal(await page.getByLabel('Include Test account').isChecked(), false);
+  await page.getByRole('button', { name: 'Open New Draft' }).click();
+  await page.getByRole('heading', { name: 'December 2026' }).waitFor();
+  assert.equal(await page.locator('[data-key^="M00006|"]').count(), 0);
+  const cell = page.locator('[data-key="TEST-A-1|2026-12-03"]');
+  await cell.click();
+  await page.selectOption('#assignment', 'AM');
+  await page.click('#apply');
+  assert.equal(await cell.textContent(), 'AM');
+  await page.getByRole('button', { name: 'Undo', exact: true }).click();
+  assert.notEqual(await cell.textContent(), 'AM');
+  for (const id of ['groups', 'coverage', 'demand', 'generate', 'csv', 'xlsx']) assert.equal(await page.locator('#' + id).isVisible(), true);
+  assert.deepEqual(external, []);
+  assert.deepEqual(errors, []);
+});
+
 test('mobile fixture CSP denies Affiliate, retries failed reads and reports stale draft without overwriting it', async t => {
   let unavailable = false, revision = 'one';
   const { page, base, errors, external } = await setup(t, { role: 'CSP_ADMIN',

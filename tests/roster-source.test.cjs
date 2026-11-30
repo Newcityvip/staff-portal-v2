@@ -99,6 +99,48 @@ test('duplicates and ambiguous time or staff records cannot be silently loaded',
   assert.throws(() => sourceDraft(source), /Resolve source conflicts/);
 });
 
+test('read-only drafting accepts an unpublished December without using mismatched historical times', async () => {
+  const { prepareRosterSource, sourceDraft } = await adapter;
+  const { contextFor } = await model;
+  const raw = payload();
+  raw.staff.push({ ...raw.staff[0], staff_id: 'M00006', full_name: 'Test account' });
+  raw.schedule = raw.schedule.filter(row => row.schedule_month !== month);
+  const next = raw.schedule.find(row => row.schedule_month === '2027-01');
+  next.end_time = '01:30:00';
+  raw.schedule.push({ ...next, schedule_month: '2026-11', schedule_date: '2026-11-29' });
+  const original = structuredClone(raw);
+  assert.equal(prepareRosterSource(raw, 'Affiliate', month).usable, false, 'strict publishing validation does not change');
+  const options = { readOnlyDraft: true };
+  const source = prepareRosterSource(raw, 'Affiliate', month, options);
+  assert.equal(source.usable, true);
+  assert.equal(source.hasPublishedRows, false);
+  assert.equal(source.warnings.length, 2);
+  assert.equal(source.rows.find(row => row.date === next.schedule_date).end, '01:30:00');
+  assert.equal(source.staff.find(person => person.id === 'M00006').defaultExcluded, true);
+  assert.deepEqual(raw, original);
+  const context = contextFor(sourceDraft(source, ['TEST-A-1'], false), 'Affiliate', month);
+  assert.deepEqual(context.draft.cells, {});
+  assert.equal(context.previous['TEST-A-1|2026-11-30'], 'OFF');
+  assert.equal(context.previous['TEST-A-1|2026-11-29'], undefined);
+  assert.equal(context.next['TEST-A-1|2027-01-01'], undefined);
+
+  const approvedLeave = { ...next, schedule_month: month, schedule_date: month + '-04',
+    status: 'AL', shift_code: 'AL', start_time: '', end_time: '' };
+  const withLeave = prepareRosterSource({ ...raw, schedule: [...raw.schedule, approvedLeave] }, 'Affiliate', month, options);
+  assert.equal(withLeave.hasPublishedRows, true);
+  assert.equal(sourceDraft(withLeave, ['TEST-A-1'], false).leave['TEST-A-1|2026-12-04'], 'AL');
+  for (const invalid of [
+    { ...next, schedule_month: month, schedule_date: month + '-03' },
+    { ...next, start_time: 'invalid' },
+    { ...next, status: 'OFF' },
+    { ...next, shift_code: 'UNKNOWN' }
+  ]) {
+    const broken = prepareRosterSource({ ...raw, schedule: [...raw.schedule.filter(row => row !== next), invalid] }, 'Affiliate', month, options);
+    assert.equal(broken.usable, false);
+    assert.equal(broken.issues.length, 1);
+  }
+});
+
 test('read timeout applies through response body, coalesces requests and reports changed revisions without fallback', async () => {
   const { createSourceReader, fixtureDraftKey } = await adapter;
   let mode = 'slow', calls = 0;

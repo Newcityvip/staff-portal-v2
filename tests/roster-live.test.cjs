@@ -10,7 +10,7 @@ const ip = '192.0.2.12', otherIp = '192.0.2.13', origin = 'https://roster.exampl
 const gas = 'https://script.google.com/macros/s/sanitized-fixture/exec';
 const bridge = 'a'.repeat(64), sessionKey = 'b'.repeat(64);
 
-async function fixture({ publishing = false, fault = false } = {}) {
+async function fixture({ publishing = false, fault = false, documentStore = true } = {}) {
   const { createPortalWorker, rosterSignature } = await workerModule;
   const baseClock = Date.UTC(2027, 0, 1, 0, 0, 20);
   let clock = baseClock, lock = true;
@@ -68,7 +68,10 @@ async function fixture({ publishing = false, fault = false } = {}) {
   };
   const context = vm.createContext({
     Date: class extends Date { static now() { return clock; } },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: k => props.get(k), setProperty: (k, v) => props.set(k, v) }) },
+    PropertiesService: {
+      getDocumentProperties: () => documentStore ? { getProperty: k => props.get(k), setProperty: (k, v) => props.set(k, v) } : null,
+      getScriptProperties: () => { throw Error('Roster requests must not use the legacy Script Properties store'); }
+    },
     LockService: { getScriptLock: () => ({ tryLock: () => {
       if (!lock || lockHeld) return false;
       return lockHeld = true;
@@ -122,6 +125,17 @@ async function fixture({ publishing = false, fault = false } = {}) {
     closeWindow: () => { verifiedWindow = false; },
     advance: ms => { clock += ms; }, busy: () => { lock = false; } };
 }
+
+test('roster configuration stays separate from legacy properties and an unavailable store fails closed', async () => {
+  const f = await fixture();
+  const token = await f.auth('root-admin');
+  assert.ok(token);
+  assert.equal((await f.snapshot(token, 'Affiliate')).status, 200);
+  assert.equal((await f.snapshot(token, 'CSP')).status, 200);
+  const unavailable = await fixture({ documentStore: false });
+  assert.equal((await unavailable.send('/roster/v1/login', { login_id: 'root-admin', password: 'fixture-pw' })).status, 503);
+  assert.deepEqual(unavailable.reads, []);
+});
 
 test('legacy GET, POST and OPTIONS preserve forwarding, status, body and wildcard CORS', async () => {
   const f = await fixture();

@@ -18,15 +18,19 @@ server-verified roster sign-in. Local previews do not use the live Worker.
    project files or change the manifest, execution identity, or access mode.
    The validator is already built. Do not upload the superseded Sheets
    staging adapter or any Node source.
-3. In Apps Script **Project Settings > Script properties**, configure
+3. In the bound spreadsheet's Apps Script **Document Properties**, configure
    `ROSTER_BRIDGE_KEY` and `ROSTER_SESSION_KEY` as different random 32-byte
    values encoded as 64 hex characters. Keep the session key in Apps Script
    only. Configure `ROSTER_TEAM_SHIFT_CODES` with the confirmed active codes
    for both Affiliate and CSP, and optional `ROSTER_EXCLUDED_STAFF_IDS`.
    Check the allowlist and the Staff Master, shift and schedule headers on
    both teams. Do not guess the active-code lists or change Sheet data to
-   make them fit. Leave `ROSTER_PUBLISH_ENABLED` unset. Keep
-   `ROSTER_ENABLED` off until the signed read-only check can be performed.
+   make them fit. Set `ROSTER_PUBLISH_ENABLED=0`. The roster does not fall
+   back to Script Properties; keep that store unchanged for existing portal
+   functionality. Provision secrets from an owner-only input inside the
+   bound spreadsheet, not source, logs, or spreadsheet cells. Confirm the
+   document store works from the deployed web app before releasing Pages.
+   Keep `ROSTER_ENABLED` off until the signed read-only check can be performed.
 4. Use **Deploy > Manage deployments > Edit** to create a new version of the
    **existing** deployment, retaining its URL. After approval, in Cloudflare
    **Workers & Pages > staff-portal-api-v2**, prepare the ES-module Worker

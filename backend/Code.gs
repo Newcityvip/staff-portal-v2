@@ -3761,7 +3761,8 @@ function rosterReply(status, data) {
 
 function rosterReadV1(envelope) {
   try {
-    const props = PropertiesService.getScriptProperties();
+    const props = PropertiesService.getDocumentProperties();
+    if (!props) return rosterReply(503);
     const bridge = props.getProperty("ROSTER_BRIDGE_KEY");
     const sessionKey = props.getProperty("ROSTER_SESSION_KEY");
     if (props.getProperty("ROSTER_ENABLED") !== "1" || !/^[a-f0-9]{64}$/i.test(bridge || "") ||

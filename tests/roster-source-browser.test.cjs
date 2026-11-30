@@ -215,6 +215,36 @@ test('unpublished December with historical time warnings opens a populated edito
   assert.deepEqual(errors, []);
 });
 
+test('mouse-drag selects a continuous range for manual leave without applying row locks', async t => {
+  const { page, base, errors, external } = await setup(t, {}, 1280);
+  await page.goto(base + 'admin-roster-source.html?team=Affiliate&month=2026-12');
+  await page.getByRole('button', { name: 'Open New Draft' }).click();
+  const cell = day => page.locator('[data-key="TEST-A-1|2026-12-0' + day + '"]');
+  await cell(5).scrollIntoViewIfNeeded();
+  const point = async day => {
+    const b = await cell(day).boundingBox();
+    return [b.x + b.width / 2, b.y + b.height / 2];
+  };
+  await page.mouse.move(...await point(2));
+  await page.mouse.down();
+  await page.mouse.move(...await point(5), { steps: 8 });
+  await page.mouse.up();
+  assert.equal(await page.locator('#selection').textContent(), '4 selected');
+  await page.selectOption('#assignment', 'UL');
+  await page.click('#apply');
+  for (const day of [2,3,4,5]) {
+    assert.equal(await cell(day).textContent(), 'UL');
+    assert.equal(await cell(day).getAttribute('data-locked'), 'false');
+    assert.equal(await cell(day).getAttribute('data-source'), 'manual-leave');
+  }
+  await cell(3).click();
+  await page.click('#clear');
+  assert.equal(await cell(3).textContent(), '-');
+  assert.equal(await cell(2).textContent(), 'UL');
+  assert.deepEqual(errors, []);
+  assert.deepEqual(external, []);
+});
+
 test('mobile fixture CSP denies Affiliate, retries failed reads and reports stale draft without overwriting it', async t => {
   let unavailable = false, revision = 'one';
   const { page, base, errors, external } = await setup(t, { role: 'CSP_ADMIN',

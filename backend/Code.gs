@@ -3772,13 +3772,14 @@ function rosterReadV1(envelope) {
       typeof envelope.nonce !== "string" || !/^[a-f0-9-]{36}$/i.test(envelope.nonce) ||
       typeof envelope.ip !== "string" || !/^[0-9a-f:.]{3,64}$/i.test(envelope.ip) ||
       typeof envelope.payload !== "string" || envelope.payload.length >
-        (props.getProperty("ROSTER_PUBLISH_ENABLED") === "1" ? 262144 : 4096) ||
+        (props.getProperty("ROSTER_PUBLISH_ENABLED") === "1" ? 262144 : 16384) ||
       typeof envelope.signature !== "string" || !/^[a-f0-9]{64}$/.test(envelope.signature) ||
       !rosterEqual(envelope.signature, rosterMac(bridge, ["roster-v1", envelope.time, envelope.nonce,
         envelope.ip, envelope.payload].join("\n")))) return rosterReply(403);
     const payload = JSON.parse(envelope.payload);
-    if (!payload || !["snapshot", "login", "publish"].includes(payload.operation) ||
-      (payload.operation !== "publish" && envelope.payload.length > 4096)) return rosterReply(403);
+    if (!payload || !["snapshot", "login", "publish", "session", "config"].includes(payload.operation) ||
+      (!["publish", "config"].includes(payload.operation) && envelope.payload.length > 4096) ||
+      (payload.operation === "config" && envelope.payload.length > 16384)) return rosterReply(403);
     if (payload.operation === "publish" && !["preview", "commit", "status", "recover"].includes(payload.action)) return rosterReply(403);
     if (!rosterSheetValues(SHEETS.IP).slice(1).some(function (row) {
       return clean(row[1]) === envelope.ip && safeUpper(row[3]) === "ACTIVE";
@@ -3792,23 +3793,24 @@ function rosterReadV1(envelope) {
       const submitted = rosterMac(sessionKey, "roster-password\n" + clean(payload.password));
       const expected = rosterMac(sessionKey, "roster-password\n" + (verified ? verified.password : ""));
       if (!rosterEqual(submitted, expected) || !verified) return rosterReply(401);
-      const encoded = Utilities.base64EncodeWebSafe(JSON.stringify({
-        id: verified.id, ip: envelope.ip, issued: now, expires: now + 600000,
-        credential: rosterCredential(sessionKey, verified)
-      }), Utilities.Charset.UTF_8).replace(/=+$/, "");
-      return rosterReply(200, { token: encoded + "." + rosterMac(sessionKey, "roster-session\n" + encoded),
-        teams: verified.teams, expiresAt: now + 600000 });
+      return rosterStartLease(props, sessionKey, verified, envelope.ip, now);
     }
     const session = rosterVerifySession(payload.session, sessionKey, envelope.ip, now);
     if (!session) return rosterReply(401);
     const admin = rosterAdminRecord("id", session.id);
     if (!admin || !rosterEqual(session.credential, rosterCredential(sessionKey, admin))) return rosterReply(401);
+    const leaseKey = rosterLeaseKey(sessionKey, admin);
+    const lease = rosterLeases(props, leaseKey)[session.sid];
+    if (!lease || lease <= now || lease > session.expires) return rosterReply(401);
+    if (payload.operation === "session") return rosterUpdateLease(props, leaseKey, sessionKey, admin, session, payload.action, now);
     if (typeof payload.team !== "string" || !admin.teams.includes(payload.team)) return rosterReply(403);
     if (typeof payload.month !== "string" || !/^20\d\d-(0[1-9]|1[0-2])$/.test(payload.month)) return rosterReply(400);
     if (payload.operation === "publish") return rosterPublishRequest(props, admin, sessionKey, payload);
+    if (payload.operation === "config") return rosterChangeTeamConfig(props, payload);
     const snapshot = rosterSnapshot(props, payload.team, payload.month);
     return rosterReply(200, Object.assign(snapshot, {
-      principal: rosterMac(sessionKey, "roster-draft-id\n" + admin.id), teams: admin.teams
+      principal: rosterMac(sessionKey, "roster-draft-id\n" + admin.id), teams: admin.teams,
+      teamConfig: rosterTeamConfig(props, payload.team)
     }));
   } catch (_) {
     return rosterReply(503);
@@ -3827,7 +3829,118 @@ function rosterVerifySession(token, secret, ip, now) {
   const data = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(padded)).getDataAsString("UTF-8"));
   return data && data.ip === ip && typeof data.id === "string" && data.id &&
     Number.isSafeInteger(data.issued) && Number.isSafeInteger(data.expires) &&
-    data.issued <= now && data.expires > now && data.expires - data.issued === 600000 ? data : null;
+    typeof data.sid === "string" && /^[a-f0-9-]{36}$/i.test(data.sid) &&
+    data.issued <= now && data.expires > now && data.expires - data.issued === 86400000 ? data : null;
+}
+
+function rosterLeaseKey(secret, admin) {
+  return "ROSTER_LEASE_" + rosterMac(secret, "lease\n" + admin.id);
+}
+
+function rosterLeases(props, key) {
+  return JSON.parse(props.getProperty(key) || "{}");
+}
+
+function rosterLeaseIdentity(secret, admin, expiresAt, absoluteExpiresAt) {
+  return { teams: admin.teams, expiresAt, absoluteExpiresAt,
+    principal: rosterMac(secret, "roster-draft-id\n" + admin.id),
+    draftKey: rosterMac(secret, "roster-local-draft-encryption\n" + admin.id) };
+}
+
+function rosterStartLease(props, secret, admin, ip, now) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(50)) return rosterReply(503);
+  try {
+    const sid = Utilities.getUuid(), expires = now + 86400000, idle = now + 28800000;
+    const key = rosterLeaseKey(secret, admin), leases = rosterLeases(props, key);
+    const recent = Object.entries(leases).filter(([, at]) => at > now).sort((a, b) => b[1] - a[1]).slice(0, 7);
+    props.setProperty(key, JSON.stringify(Object.assign(Object.fromEntries(recent), { [sid]: idle })));
+    const encoded = Utilities.base64EncodeWebSafe(JSON.stringify({ id: admin.id, ip, sid, issued: now, expires,
+      credential: rosterCredential(secret, admin) }), Utilities.Charset.UTF_8).replace(/=+$/, "");
+    return rosterReply(200, Object.assign(rosterLeaseIdentity(secret, admin, idle, expires),
+      { token: encoded + "." + rosterMac(secret, "roster-session\n" + encoded) }));
+  } finally { lock.releaseLock(); }
+}
+
+function rosterUpdateLease(props, key, secret, admin, session, action, now) {
+  if (!["refresh", "logout"].includes(action)) return rosterReply(400);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(50)) return rosterReply(503);
+  try {
+    const leases = rosterLeases(props, key), idle = leases[session.sid];
+    if (!idle || idle <= now || idle > session.expires) return rosterReply(401);
+    if (action === "logout") {
+      delete leases[session.sid];
+      props.setProperty(key, JSON.stringify(leases));
+      return rosterReply(200);
+    }
+    const next = Math.min(now + 28800000, session.expires);
+    if (next > idle) {
+      leases[session.sid] = next;
+      props.setProperty(key, JSON.stringify(leases));
+    }
+    return rosterReply(200, rosterLeaseIdentity(secret, admin, Math.max(idle, next), session.expires));
+  } finally { lock.releaseLock(); }
+}
+
+function rosterTeamConfig(props, team) {
+  const saved = props.getProperty("ROSTER_TEAM_CONFIG_" + team);
+  if (saved) {
+    const config = JSON.parse(saved);
+    return { revision: config.revision, groups: config.groups,
+      memberships: config.memberships.map(([id, group, from, temporary]) => ({ id, group, from, temporary })) };
+  }
+  return { revision: 0, groups: team === "Affiliate" ? [{ id: "old", name: "OLD Brands" }, { id: "new", name: "NEW Brands" }] :
+    [{ id: "csp", name: "CSP Operations" }], memberships: [] };
+}
+
+function rosterChangeTeamConfig(props, payload) {
+  const { team, month, revision, change } = payload;
+  if (!Number.isSafeInteger(revision) || revision < 0 || !change || typeof change !== "object" || Array.isArray(change)) return rosterReply(400);
+  if (change.action === "transfer") {
+    if (!Array.isArray(change.ids) || !change.ids.length || change.ids.length > 100 || new Set(change.ids).size !== change.ids.length ||
+        typeof change.temporary !== "boolean" || !change.ids.every(id => typeof id === "string" && /^[A-Z0-9_.-]{1,64}$/.test(id))) return rosterReply(400);
+    const rows = rosterSheetValues(SHEETS.STAFF), fields = rosterColumns(rows, ["staff_id", "team", "status"]);
+    if (!change.ids.every(id => {
+      const matched = rows.slice(1).filter(row => safeUpper(row[fields.staff_id]) === id);
+      return matched.length === 1 && safeUpper(matched[0][fields.team]) === safeUpper(team) && safeUpper(matched[0][fields.status]) === "ACTIVE";
+    })) return rosterReply(403);
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(50)) return rosterReply(503);
+  try {
+    const config = rosterTeamConfig(props, team);
+    if (revision !== config.revision) return rosterReply(409);
+    const group = config.groups.find(g => g.id === change.group);
+    if (change.action === "save_group") {
+      const name = clean(change.name);
+      if (typeof change.name !== "string" || !name || name.length > 40 || /[\u0000-\u001f]/.test(name) ||
+          name.toLowerCase() === "unassigned" || (change.group !== "" && (!group || group.archivedFrom)) ||
+          config.groups.some(g => g.id !== change.group && g.name.toLowerCase() === name.toLowerCase())) return rosterReply(400);
+      if (group) group.name = name;
+      else config.groups.push({ id: Utilities.getUuid(), name: name });
+    } else if (change.action === "archive_group") {
+      if (!group || group.archivedFrom || ["old", "new", "csp"].includes(group.id)) return rosterReply(409);
+      const active = new Map();
+      for (const m of config.memberships) {
+        if (m.group === group.id && m.from >= month) return rosterReply(409);
+        if (!m.temporary && m.from <= month && (!active.has(m.id) || active.get(m.id).from < m.from)) active.set(m.id, m);
+      }
+      if ([...active.values()].some(m => m.group === group.id)) return rosterReply(409);
+      group.archivedFrom = month;
+    } else if (change.action === "transfer") {
+      if (change.group !== "unassigned" && (!group || group.archivedFrom)) return rosterReply(400);
+      const ids = new Set(change.ids);
+      config.memberships = config.memberships.filter(m => !ids.has(m.id) || m.from !== month || m.temporary !== change.temporary);
+      for (const id of ids) config.memberships.push({ id, group: change.group, from: month, temporary: change.temporary });
+    } else return rosterReply(400);
+    config.revision++;
+    const serialized = JSON.stringify({ revision: config.revision, groups: config.groups,
+      memberships: config.memberships.map(m => [m.id, m.group, m.from, m.temporary]) });
+    if (Utilities.newBlob(serialized).getBytes().length > 8500) return rosterReply(409);
+    props.setProperty("ROSTER_TEAM_CONFIG_" + team, serialized);
+    return rosterReply(200, { teamConfig: config });
+  } finally { lock.releaseLock(); }
 }
 
 function rosterAdmit(props, envelope, now, login, secret) {

@@ -1,5 +1,5 @@
 import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAssignments, contextFor, coverage,
-  createHistory, datesFor, draftFor, importedLeave, isManualLock, key, overrideApprovedLeave, previousPattern,
+  createHistory, datesFor, draftFor, groupOf, importedLeave, isManualLock, key, overrideApprovedLeave, previousPattern,
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
 import { adjustmentTrial, recoveryValidation, staffingPreflight, validate } from "./roster-generator.js";
 import { downloadRoster } from "./roster-export.js";
@@ -45,6 +45,9 @@ const loaded = structuredClone(initial.model);
 const history = createHistory(initial.model);
 let team = initial.team, month = initial.month, group = "", preview = false;
 let saved = JSON.stringify(initial), current, clipboard = [], selected = new Set(), anchor = "", worker;
+let teamConfig = fixture?.teamConfig, drag, suppressDragClick = false, lastQueued = "", saveSequence = 0, scrollSave, configSaving = false;
+const autosave = liveMode && fixture?.autosave === true;
+group = fixture?.view?.group || "";
 let showReport = false;
 if (fixture) {
   $("roster-mode").textContent = publishFixture ? "Fixture source / Simulated publishing enabled" :
@@ -124,17 +127,17 @@ function updateSelection() {
   $("paste").disabled = preview || !selected.size || !clipboard.length;
   $("override-leave").disabled = preview || ![...selected].some(k => importedLeave(current, k));
 }
+function selectionRectangle(from, to) {
+  const [startId, startDate] = from.split("|"), [endId, endDate] = to.split("|");
+  const people = [...$("matrix").querySelectorAll("[data-person]")].map(el => el.dataset.person);
+  const [lo, hi] = [people.indexOf(startId), people.indexOf(endId)].sort((a, b) => a - b);
+  return lo < 0 ? [to] : people.slice(lo, hi + 1).flatMap(id => current.dates.filter(date =>
+    date >= startDate && date <= endDate || date >= endDate && date <= startDate).map(date => key(id, date)));
+}
 function selectCell(k, event) {
+  if (suppressDragClick && event.detail) return;
   if (event.shiftKey && anchor) {
-    const [startId, startDate] = anchor.split("|"), [endId, endDate] = k.split("|");
-    const people = [...$("matrix").querySelectorAll("[data-person]")].map(element => element.dataset.person);
-    const [lo, hi] = [people.indexOf(startId), people.indexOf(endId)].sort((a, b) => a - b);
-    if (lo >= 0) {
-      selected = new Set();
-      for (const id of people.slice(lo, hi + 1)) for (const date of current.dates) {
-        if ((date >= startDate && date <= endDate) || (date >= endDate && date <= startDate)) selected.add(key(id, date));
-      }
-    }
+    selected = new Set(selectionRectangle(anchor, k));
   } else if ($("multi").checked || event.ctrlKey || event.metaKey) {
     if (selected.has(k)) selected.delete(k); else selected.add(k);
     anchor = k;
@@ -143,6 +146,67 @@ function selectCell(k, event) {
     anchor = k;
   }
   updateSelection();
+}
+
+$("matrix").addEventListener("pointerdown", event => {
+  const cell = event.target.closest("button.cell");
+  if (!cell || event.pointerType !== "mouse" || event.button !== 0) return;
+  suppressDragClick = false;
+  drag = { pointer: event.pointerId, start: cell.dataset.key, base: $("multi").checked || event.ctrlKey || event.metaKey ? [...selected] : [] };
+});
+$("matrix").addEventListener("pointerover", event => {
+  const cell = event.target.closest("button.cell");
+  if (!cell || drag?.pointer !== event.pointerId || !(event.buttons & 1) ||
+      !suppressDragClick && cell.dataset.key === drag.start) return;
+  suppressDragClick = true;
+  anchor = drag.start;
+  selected = new Set([...drag.base, ...selectionRectangle(anchor, cell.dataset.key)]);
+  updateSelection();
+});
+for (const type of ["pointerup", "pointercancel"]) addEventListener(type, event => {
+  if (drag?.pointer === event.pointerId) drag = null;
+});
+
+function sendToSource(type, data = {}) {
+  return new Promise(resolve => {
+    const { port1, port2 } = new MessageChannel();
+    const timer = setTimeout(() => { port1.close(); resolve({ ok: false }); }, 15000);
+    port1.onmessage = event => { clearTimeout(timer); port1.close(); resolve(event.data); };
+    window.parent.postMessage({ type, ...data }, location.origin, [port2]);
+  });
+}
+
+function draftRecord() {
+  const { people, groups, memberships, snapshots, transitions } = history.current;
+  return { revision: fixture.revision, included: people.map(p => p.id), groups, memberships, transitions,
+    snapshots: snapshots.map(record => ({ ...record, people: record.people.map(p => ({ id: p.id, group: p.group })) })),
+    draft: draftFor(history.current, team, month), view: { group, top: $("scroll").scrollTop, left: $("scroll").scrollLeft } };
+}
+async function autoSave(force = false) {
+  if (!autosave) return;
+  const data = draftRecord(), serialized = JSON.stringify(data);
+  if (!force && serialized === lastQueued) return;
+  lastQueued = serialized;
+  const attempt = ++saveSequence, indicator = $("autosave-status");
+  indicator.hidden = false;
+  indicator.textContent = "Saving draft...";
+  const state = JSON.stringify({ model: history.current, team, month });
+  const result = await sendToSource("roster-editor-save", { data });
+  if (attempt !== saveSequence) return;
+  if (!result.ok) lastQueued = "";
+  else saved = state;
+  indicator.textContent = result.ok ? "Draft saved on this device at " + new Date(result.savedAt).toLocaleTimeString() :
+    "Draft not saved. Use Save draft to retry.";
+  $("save").textContent = dirty() ? "Save draft" : "Saved";
+}
+if (autosave) {
+  let lastActivity = 0;
+  for (const type of ["pointerdown", "keydown", "wheel"]) addEventListener(type, event => {
+    if (!event.isTrusted || Date.now() - lastActivity < 1000) return;
+    lastActivity = Date.now();
+    window.parent.postMessage({ type: "roster-editor-activity" }, location.origin);
+  }, { passive: true });
+  $("scroll").addEventListener("scroll", () => { clearTimeout(scrollSave); scrollSave = setTimeout(autoSave, 250); }, { passive: true });
 }
 
 function renderGrid(report) {
@@ -288,6 +352,7 @@ function render() {
   $("validation-title").textContent = "Monthly validation / " + (issues.errors.length - blanks) + " blocking / " +
     blanks + " unassigned / " + issues.warnings.length + " warnings";
   $("issues").replaceChildren(validationSummary(issues));
+  autoSave();
 }
 
 function validationSummary({ errors, warnings }, groupRepeated = true) {
@@ -454,11 +519,13 @@ function groupsDialog() {
   for (const person of current.people) checklist.append(label(person.name + " / " +
     (current.groups.find(g => g.id === person.group)?.name || "Unassigned"), input("checkbox", person.id)));
   openDialog("Brand groups", [
+    ...(teamConfig ? [make("p", "Group names and staff transfers are shared team settings. Coverage, rules and roster cells belong to this draft.")] : []),
     row(label("Group", groupList), label("Name", name), button("Save group", () => {
       const value = name.value.trim();
       if (!value || current.groups.some(g => g.id !== groupList.value && g.name.toLowerCase() === value.toLowerCase())) {
         feedback.textContent = "Enter a nonempty, unique group name."; return;
       }
+      if (teamConfig) return changeTeamConfig({ action: "save_group", group: groupList.value, name: value }, month, feedback);
       history.change(model => {
         const existing = model.groups.find(g => g.id === groupList.value);
         if (existing) existing.name = value;
@@ -467,7 +534,10 @@ function groupsDialog() {
       render();
       groupsDialog();
       notify("Group saved in the current draft.");
-    })),
+    }), ...(teamConfig ? [button("Archive unused custom group", () => {
+      if (!groupList.value || !confirm("Archive this unused custom group for the team?")) return;
+      changeTeamConfig({ action: "archive_group", group: groupList.value }, month, feedback);
+    })] : [])),
     make("h3", "Transfer staff"),
     checklist,
     row(label("To group", target), label("Effective month", effective), label("Duration", duration), button("Transfer", () => {
@@ -476,6 +546,8 @@ function groupsDialog() {
       if (!datesFor(effective.value).length || effective.value < "2020-01" || effective.value > "2099-12") {
         feedback.textContent = "Enter a month between 2020 and 2099."; return;
       }
+      if (teamConfig) return changeTeamConfig({ action: "transfer", group: target.value, ids,
+        temporary: duration.value === "temporary" }, effective.value, feedback);
       history.change(model => {
         if (transferMany(model, ids, target.value, effective.value, duration.value === "temporary")) draftFor(model, team, month).revision++;
       });
@@ -485,6 +557,35 @@ function groupsDialog() {
     })),
     feedback
   ]);
+}
+
+async function changeTeamConfig(change, effectiveMonth, feedback) {
+  if (configSaving) return;
+  configSaving = true;
+  feedback.textContent = "Saving shared team configuration...";
+  const result = await sendToSource("roster-editor-config", { revision: teamConfig.revision, change, month: effectiveMonth });
+  configSaving = false;
+  if (!result.ok) {
+    feedback.textContent = result.status === 409 ? "Not saved: settings changed elsewhere or this group cannot be archived. Refresh the source before retrying." :
+      "Not saved. Check permissions or reconnect, then retry.";
+    return;
+  }
+  teamConfig = result.teamConfig;
+  history.sync(model => {
+    const shared = teamConfig.groups.filter(g => !g.archivedFrom || g.archivedFrom > month ||
+      model.people.some(p => groupOf(model, p.id, month) === g.id));
+    const known = new Set(teamConfig.groups.map(g => g.id));
+    model.groups = [...shared.map(g => ({ ...g, team })), ...model.groups.filter(g => !known.has(g.id))];
+    if (change.action === "transfer") {
+      transferMany(model, change.ids, change.group, effectiveMonth, change.temporary);
+      if (!change.temporary) model.memberships.push(...teamConfig.memberships.filter(m => m.temporary && m.from === effectiveMonth &&
+        change.ids.includes(m.id)));
+    }
+  });
+  if (!history.current.groups.some(g => g.id === group)) group = "";
+  render();
+  if ($("dialog").open) groupsDialog();
+  notify("Shared team configuration saved.");
 }
 
 function coverageDialog(initialGroup = group, initialPeriod = "*") {
@@ -1432,15 +1533,11 @@ $("undo").onclick = () => { history.undo(); render(); };
 $("undo-recovery").onclick = undoRecovery;
 $("redo").onclick = () => { history.redo(); render(); };
 $("save").onclick = () => {
+  if (autosave) return autoSave(true);
   try {
     if (fixture) {
-      const { people, memberships, snapshots, transitions } = history.current;
-      const draft = draftFor(history.current, team, month);
       const sourceDraftKey = liveMode ? fixtureTools.liveDraftKey : fixtureTools.fixtureDraftKey;
-      localStorage.setItem(sourceDraftKey(fixture.principal, team, month), JSON.stringify({
-        revision: fixture.revision, included: people.map(p => p.id), memberships, transitions,
-        snapshots: snapshots.map(record => ({ ...record, people: record.people.map(p => ({ id: p.id, group: p.group })) })), draft
-      }));
+      localStorage.setItem(sourceDraftKey(fixture.principal, team, month), JSON.stringify(draftRecord()));
     } else save(localStorage, history.current, team, month);
     saved = JSON.stringify({ model: history.current, team, month });
     render(); notify("Draft saved in this browser.");
@@ -1464,4 +1561,11 @@ for (const format of ["csv", "xlsx", "audit-csv"]) $(format).onclick = async () 
 };
 window.addEventListener("beforeunload", event => { if (dirty()) { event.preventDefault(); event.returnValue = ""; } });
 $("generation").value = team === "Affiliate" ? "pm" : "balanced";
+if (fixture?.view) {
+  const view = fixture.view;
+  requestAnimationFrame(() => {
+    $("scroll").scrollTo({ top: Math.max(0, +view.top || 0), left: Math.max(0, +view.left || 0) });
+    autoSave();
+  });
+}
 render();

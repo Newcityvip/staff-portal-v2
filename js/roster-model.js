@@ -230,6 +230,7 @@ export function createHistory(model) {
       current = next;
       redo.length = 0;
     },
+    sync(edit) { for (const entry of [current, ...undo, ...redo]) edit(entry); },
     undo() { if (undo.length) { redo.push(current); current = undo.pop(); } },
     redo() { if (redo.length) { undo.push(current); current = redo.pop(); } }
   };

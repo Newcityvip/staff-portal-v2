@@ -58,7 +58,8 @@ test('protected production backend functions remain byte-identical', () => {
     'getActiveBreakRows', 'getAdminDashboardFull', 'getTodaySummary', 'listScheduleRows'];
   assert.deepEqual([...next.keys()].slice(0, old.size), [...old.keys()]);
   assert.deepEqual([...next.keys()].slice(old.size), ['rosterHex', 'rosterMac', 'rosterEqual', 'rosterReply',
-    'rosterReadV1', 'rosterCredential', 'rosterVerifySession', 'rosterAdmit', 'rosterSheetValues',
+    'rosterReadV1', 'rosterCredential', 'rosterVerifySession', 'rosterLeaseKey', 'rosterLeases', 'rosterLeaseIdentity',
+    'rosterStartLease', 'rosterUpdateLease', 'rosterTeamConfig', 'rosterChangeTeamConfig', 'rosterAdmit', 'rosterSheetValues',
     'rosterAdminRecord', 'rosterColumns', 'rosterSnapshot']);
   const rosterRoute = '      case "roster_v1":\n        return jsonOut(rosterReadV1(body));\n';
   assert.equal(next.get('doPost').split(rosterRoute).length, 2, 'one additive roster dispatch only');

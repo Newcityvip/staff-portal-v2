@@ -1,6 +1,7 @@
 import { datesFor, draftFor } from "./roster-model.js";
 import { createSourceReader, draftComparison, fixtureDraftKey, fixtureHandoffKey, liveDraftKey, sourceDraft } from "./roster-source.js";
 import * as liveConfig from "./roster-live-config.js";
+import { draftVault } from "./roster-continuity.js";
 
 const $ = id => document.getElementById(id);
 const loopback = location.protocol === "http:" && location.hostname === "127.0.0.1";
@@ -10,7 +11,9 @@ const publishFixture = loopback && !live && document.body.dataset.rosterPublishF
 const enabled = live && liveConfig.rosterLiveEnabled === true && location.origin === liveConfig.rosterLiveOrigin;
 const livePublishing = enabled && location.protocol === "https:" && liveConfig.rosterPublishEnabled === true;
 const draftKey = live ? liveDraftKey : fixtureDraftKey;
-let session, expiry, editor, handoff, reader;
+let session, expiry, editor, handoff, reader, renewal, retryRenewalAt = 0;
+const sessionKey = "spv2.roster.tab-session.v2";
+const workspace = (team, month) => team + "." + month;
 const post = (operation, data, signal) => fetch(liveConfig.rosterWorker + "/roster/v1/" + operation, {
   method: "POST", credentials: "omit", cache: "no-store", redirect: "error", signal,
   headers: { "Content-Type": "application/json", ...(session && operation !== "login" ? { Authorization: "Bearer " + session.token } : {}) },
@@ -32,10 +35,17 @@ const table = (headers, rows) => {
   for (const row of rows) body.insertRow().append(...row.map(value => element("td", String(value ?? ""))));
   return t;
 };
-function paint(result) {
+async function paint(result) {
   source = result.source;
-  try { local = JSON.parse(localStorage.getItem(draftKey(source.principal, source.team, source.month))); }
-  catch { local = null; }
+  const active = source, vault = session?.vault;
+  let recovered, unreadable = false;
+  try {
+    if (vault && active.principal !== session.principal) throw new Error("Wrong draft principal");
+    recovered = vault ? await vault.read(workspace(active.team, active.month)) : null;
+    if (!recovered) recovered = JSON.parse(localStorage.getItem(draftKey(active.principal, active.team, active.month)));
+  } catch { unreadable = true; }
+  if (source !== active) return false;
+  local = recovered || null;
   const directory = source.staff.map(person => {
     const check = element("input", ""); check.type = "checkbox"; check.value = person.id;
     check.disabled = Boolean(person.exclusion); check.checked = !check.disabled && !person.defaultExcluded;
@@ -62,19 +72,20 @@ function paint(result) {
     label.prepend(input); return label;
   }));
   const stale = local && local.revision !== source.revision;
-  $("draft-info").textContent = !source.usable ?
+  $("draft-info").textContent = unreadable ? "The encrypted draft could not be read. It has not been overwritten." : !source.usable ?
     (source.issues.length ? "Drafts are blocked by the source issues listed above." : "Drafts require an active working shift and OFF in the source catalog.") :
     !source.staff.some(person => !person.exclusion) ? "No eligible staff were returned for this team and month." :
     !source.hasPublishedRows ? "No schedule has been published for this month. Open a new draft to start planning." :
     stale ? "Source changed since this local draft. Review differences before preparing a replacement." :
     local ? "A local draft exists for this admin, team and month." : "New Affiliate staff are unassigned until mapped locally.";
-  $("resume-source").hidden = !local || stale || !source.usable;
+  $("resume-source").hidden = !local || !source.usable || stale && !vault;
   const canDraft = source.usable && source.staff.some(person => !person.exclusion);
-  $("blank-source").disabled = !canDraft;
-  $("copy-published").disabled = !canDraft || !source.hasPublishedRows;
+  $("blank-source").disabled = unreadable || !canDraft;
+  $("copy-published").disabled = unreadable || !canDraft || !source.hasPublishedRows;
   $("source-review").hidden = false;
+  return true;
 }
-async function refresh() {
+async function refresh(recover = false) {
   if (!(live ? session : loopback) || !$("source-month").value) return;
   const activeReader = reader;
   const team = $("source-team").value, month = $("source-month").value;
@@ -85,16 +96,20 @@ async function refresh() {
   if (result.state === "ready") {
     const allowed = result.source.teams;
     for (const option of $("source-team").options) option.disabled = !allowed.includes(option.value);
-    paint(result);
+    if (!await paint(result)) return;
     status("Last refreshed " + new Date(result.refreshedAt).toLocaleTimeString() + " / Revision " + result.source.revision +
       (result.changed ? " / Source changed; local drafts were not replaced." : ""));
+    if (session?.vault) session.vault.write("recent", { team, month }).catch(() => {});
+    if (recover === true && local?.revision === source.revision && !$("resume-source").hidden) prepare("resume");
   } else {
-    if (live && result.state === "denied") return endSession("Access denied or session expired. Sign in again from an approved network.");
+    if (live && result.state === "denied") {
+      forgetToken(); return endSession("Access denied or session expired. Sign in again from an approved network.");
+    }
     const failure = result.state === "denied" ? "Access denied or the fixture session expired. Reopen this preview to renew the fixture session." :
       result.state === "timeout" ? "Roster source timed out. Use Refresh Data to retry." : "Roster source unavailable. Use Refresh Data to retry.";
     status(failure + (result.previous ? " Showing stale data for review only." : ""));
     if (result.previous) {
-      paint(result.previous);
+      if (!await paint(result.previous)) return;
       $("resume-source").hidden = true;
       $("copy-published").disabled = $("blank-source").disabled = true;
     }
@@ -102,6 +117,9 @@ async function refresh() {
 }
 function prepare(mode) {
   if (!source?.usable || mode === "published" && !source.hasPublishedRows) return;
+  if (mode === "resume" && !local) return;
+  if (mode === "resume" && local.revision !== source.revision &&
+      !confirm("The published source changed. Recover your draft using current authorized staff and published leave?")) return;
   const included = mode === "resume" ? local.included : [...$("source-staff").querySelectorAll("input:checked")].map(i => i.value);
   const shifts = [...$("source-shifts").querySelectorAll("input:checked")].map(i => i.value);
   const model = sourceDraft(source, included, mode !== "new", shifts);
@@ -109,8 +127,16 @@ function prepare(mode) {
   const { team, month, revision, principal } = source;
   const draft = draftFor(model, team, month);
   if (mode === "resume") {
+    const published = { ...model.leave };
     Object.assign(draft, local.draft);
-    model.memberships = local.memberships;
+    for (const [cell, code] of Object.entries(published)) {
+      if (draft.leaveOverrides?.[cell]?.original !== code) {
+        if (draft.leaveOverrides) delete draft.leaveOverrides[cell];
+        draft.cells[cell] = code;
+      }
+    }
+    model.memberships = local.memberships || model.memberships;
+    if (local.groups) model.groups = local.groups;
     model.transitions = local.transitions || model.transitions;
     const directory = new Map(model.people.map(person => [person.id, person]));
     model.snapshots = (local.snapshots || []).map(record => ({ ...record, people: record.people.filter(person => directory.has(person.id))
@@ -120,7 +146,8 @@ function prepare(mode) {
     if (live) {
       if (!session || source?.revision !== revision || source?.team !== team || source?.month !== month) return;
       if (editor && !confirm("Replace the open editor? Unsaved changes will be lost.")) return;
-      handoff = { model, team, month, revision, principal, livePublishing };
+      handoff = { model, team, month, revision, principal, livePublishing, autosave: Boolean(session.vault),
+        teamConfig: source.teamConfig, view: mode === "resume" ? local.view : null };
       editor = element("iframe", "");
       editor.title = "Local roster editor"; editor.width = "100%"; editor.height = "960";
       editor.src = "admin-roster.html?source=live";
@@ -159,10 +186,86 @@ function endSession(message) {
   $("source-controls").hidden = true;
   status(message);
 }
+const forgetToken = () => { try { sessionStorage.removeItem(sessionKey); } catch {} };
+function armExpiry() {
+  clearTimeout(expiry);
+  expiry = setTimeout(() => {
+    if (session?.expiresAt > Date.now()) return armExpiry();
+    forgetToken(); endSession("Session expired. Sign in again to recover your saved draft.");
+  }, Math.min(86400000, Math.max(0, session.expiresAt - Date.now())));
+}
+function setLease(data, token) {
+  const options = [...$("source-team").options];
+  if (data.ok !== true || !/^[\w-]{1,1024}\.[a-f0-9]{64}$/.test(token || "") ||
+      !Array.isArray(data.teams) || !data.teams.length || !data.teams.every(team => options.some(o => o.value === team)) ||
+      !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now()) throw new Error("Invalid session");
+  const durable = Boolean(data.draftKey);
+  if (liveConfig.rosterContinuityEnabled && !durable) throw new Error("Roster continuity is unavailable");
+  if (durable && (!Number.isSafeInteger(data.absoluteExpiresAt) || data.expiresAt > data.absoluteExpiresAt ||
+      session?.principal && session.principal !== data.principal)) throw new Error("Invalid roster lease");
+  const vault = durable ? session?.vault || draftVault(localStorage, data.principal, data.draftKey) : null;
+  session = { token, teams: data.teams, expiresAt: data.expiresAt, vault, principal: data.principal, refreshedAt: Date.now() };
+  if (durable) try { sessionStorage.setItem(sessionKey, token); } catch {}
+  for (const option of options) option.disabled = !data.teams.includes(option.value);
+  if (!data.teams.includes($("source-team").value)) $("source-team").value = data.teams[0];
+  $("roster-login").hidden = true;
+  $("source-controls").hidden = $("roster-logout").hidden = false;
+  armExpiry();
+}
+async function resumeWorkspace() {
+  const active = session;
+  const recent = await active.vault?.read("recent").catch(() => null);
+  if (session !== active) return;
+  if (active.teams.includes(recent?.team) && datesFor(recent.month).length) {
+    $("source-team").value = recent.team;
+    $("source-month").value = recent.month;
+  }
+  await refresh(true);
+}
+function renew(active = session) {
+  if (!active || renewal) return renewal;
+  retryRenewalAt = Date.now() + 20000;
+  renewal = post("session", { action: "refresh" }, AbortSignal.timeout(12000)).then(async response => {
+    if (session !== active) return false;
+    if (response.status === 401 || response.status === 403) {
+      forgetToken(); endSession("Session ended. Sign in again to recover your saved draft."); return false;
+    }
+    if (!response.ok) return false;
+    const data = await response.json();
+    if (session !== active) return false;
+    setLease(data, active.token); return true;
+  }).catch(() => false).finally(() => { renewal = null; });
+  return renewal;
+}
+function recordActivity() {
+  const now = Date.now();
+  if (session?.vault && now - session.refreshedAt >= 240000 && now >= retryRenewalAt) renew();
+}
+for (const type of ["pointerdown", "keydown", "wheel"]) addEventListener(type, event => { if (event.isTrusted) recordActivity(); }, { passive: true });
 window.addEventListener("message", event => {
   if (!session || !editor || event.origin !== location.origin || event.source !== editor.contentWindow) return;
   if (event.data?.type === "roster-editor-ready") event.source.postMessage({ type: "roster-editor-model", handoff }, location.origin);
   if (event.data?.type === "roster-editor-back") showEditor(false);
+  if (event.data?.type === "roster-editor-activity") recordActivity();
+  if (event.data?.type === "roster-editor-save" && event.ports[0] && session.vault) {
+    const port = event.ports[0], { team, month, principal, revision } = handoff;
+    const { data } = event.data;
+    if (principal !== session.principal || !session.teams.includes(team) || data?.revision !== revision) {
+      port.postMessage({ ok: false }); port.close(); return;
+    }
+    session.vault.write(workspace(team, month), data).then(() => {
+      localStorage.removeItem(liveDraftKey(principal, team, month));
+      port.postMessage({ ok: true, savedAt: Date.now() });
+    }).catch(() => port.postMessage({ ok: false })).finally(() => port.close());
+  }
+  if (event.data?.type === "roster-editor-config" && event.ports[0] && handoff.teamConfig && session.vault) {
+    const port = event.ports[0], { revision, change, month } = event.data;
+    post("config", { team: handoff.team, month, revision, change }, AbortSignal.timeout(12000)).then(async response => {
+      const data = await response.json();
+      if (response.ok && data.ok === true && source?.team === handoff?.team) source.teamConfig = data.teamConfig;
+      port.postMessage({ ok: response.ok && data.ok === true, status: response.status, teamConfig: data.teamConfig });
+    }).catch(() => port.postMessage({ ok: false })).finally(() => port.close());
+  }
   if (event.data?.type === "roster-editor-publish" && event.ports[0]) {
     const port = event.ports[0], data = event.data.body;
     if (!livePublishing || data?.team !== handoff.team || data.month !== handoff.month ||
@@ -177,7 +280,11 @@ window.addEventListener("message", event => {
   }
 });
 $("resume-editor").onclick = () => showEditor(true);
-$("roster-logout").onclick = () => endSession("Signed out.");
+$("roster-logout").onclick = () => {
+  const revoke = session?.vault ? post("session", { action: "logout" }, AbortSignal.timeout(12000)) : null;
+  forgetToken(); endSession("Signed out on this tab.");
+  revoke?.then(result => { if (result.ok && !session) status("Signed out. Your saved draft is kept."); }).catch(() => {});
+};
 $("roster-login").onsubmit = async event => {
   event.preventDefault();
   const form = event.currentTarget, button = form.querySelector("button");
@@ -194,18 +301,9 @@ $("roster-login").onsubmit = async event => {
       return;
     }
     const result = await response.json();
-    const options = [...$("source-team").options];
-    if (result.ok !== true || !/^[\w-]{1,1024}\.[a-f0-9]{64}$/.test(result.token || "") ||
-      !Array.isArray(result.teams) || !result.teams.length || !result.teams.every(team => options.some(o => o.value === team)) ||
-      !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= Date.now()) throw new Error("Invalid session");
-    session = { token: result.token };
-    expiry = setTimeout(() => endSession("Session expired. Sign in again to continue."), Math.min(600000, result.expiresAt - Date.now()));
-    for (const option of options) option.disabled = !result.teams.includes(option.value);
-    if (!result.teams.includes($("source-team").value)) $("source-team").value = result.teams[0];
+    setLease(result, result.token);
     form.reset();
-    form.hidden = true;
-    $("source-controls").hidden = $("roster-logout").hidden = false;
-    refresh();
+    await resumeWorkspace();
   } catch { status("Sign-in unavailable. Try again."); }
   finally { button.disabled = false; }
 };
@@ -220,6 +318,17 @@ if (live) {
     .formatToParts(new Date());
   $("source-month").value = parts.find(p => p.type === "year").value + "-" + parts.find(p => p.type === "month").value;
   endSession(enabled ? "Sign in to review roster source data. Save draft changes locally before your session expires." : "Live roster access is disabled.");
+  if (enabled) {
+    let token;
+    try { token = sessionStorage.getItem(sessionKey); } catch {}
+    if (/^[\w-]{1,1024}\.[a-f0-9]{64}$/.test(token || "")) {
+      $("roster-login").hidden = true;
+      status("Restoring roster session...");
+      const pending = session = { token };
+      if (await renew(pending)) await resumeWorkspace();
+      else if (session === pending) endSession("Couldn't restore the session. Sign in again to recover your saved draft.");
+    }
+  }
 } else if (loopback) {
   if (publishFixture) $("source-mode").textContent = "Simulated publishing / No live writes";
   if (["Affiliate", "CSP"].includes(filters.get("team"))) $("source-team").value = filters.get("team");

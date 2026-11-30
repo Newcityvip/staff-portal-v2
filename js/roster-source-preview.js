@@ -16,7 +16,7 @@ const post = (operation, data, signal) => fetch(liveConfig.rosterWorker + "/rost
   headers: { "Content-Type": "application/json", ...(session && operation !== "login" ? { Authorization: "Bearer " + session.token } : {}) },
   body: JSON.stringify(data)
 });
-const makeReader = () => createSourceReader({ request: (team, month, signal) => {
+const makeReader = () => createSourceReader({ readOnlyDraft: !livePublishing && !publishFixture, request: (team, month, signal) => {
   if (live) return post("snapshot", { team, month }, signal);
   const url = new URL("roster-fixture/snapshot", location.href);
   url.search = new URLSearchParams({ team, month });
@@ -38,9 +38,9 @@ function paint(result) {
   catch { local = null; }
   const directory = source.staff.map(person => {
     const check = element("input", ""); check.type = "checkbox"; check.value = person.id;
-    check.disabled = Boolean(person.exclusion); check.checked = !check.disabled;
+    check.disabled = Boolean(person.exclusion); check.checked = !check.disabled && !person.defaultExcluded;
     check.setAttribute("aria-label", "Include " + person.name);
-    return [person.id, person.name, person.exclusion || "Active", check];
+    return [person.id, person.name, person.exclusion || (person.defaultExcluded ? "Test account / unchecked by default" : "Active"), check];
   });
   const staff = table(["ID", "Name", "Roster eligibility", "Include"], []);
   for (const [id, name, state, check] of directory) {
@@ -53,6 +53,8 @@ function paint(result) {
     .map(row => [row.id, row.date, row.code + (["AL", "SL", "UL"].includes(row.code) ? " (published leave)" : ""), row.start, row.end, row.conflict || row.status])));
   $("source-counts").textContent = source.rows.length ? source.rows.length + " rows including adjacent months / " + source.timeZone : "No published schedule rows for this window.";
   $("source-issues").replaceChildren(...source.issues.map(i => element("li", [i.kind, i.date, i.staffId].filter(Boolean).join(" / "))));
+  $("source-warning-summary").textContent = source.warnings.length ? source.warnings.length +
+    " adjacent-month rows have historical shift times that differ from the current catalog. They are shown above and treated as unknown at the draft boundary." : "";
   $("source-shifts").replaceChildren(...source.catalog.filter(s => s.kind === "work").map(shift => {
     const label = element("label", shift.id + " " + shift.start + " - " + shift.end);
     const input = element("input", ""); input.type = "checkbox"; input.checked = true; input.value = shift.id;
@@ -60,10 +62,16 @@ function paint(result) {
     label.prepend(input); return label;
   }));
   const stale = local && local.revision !== source.revision;
-  $("draft-info").textContent = stale ? "Source changed since this local draft. Review differences before preparing a replacement." :
+  $("draft-info").textContent = !source.usable ?
+    (source.issues.length ? "Drafts are blocked by the source issues listed above." : "Drafts require an active working shift and OFF in the source catalog.") :
+    !source.staff.some(person => !person.exclusion) ? "No eligible staff were returned for this team and month." :
+    !source.hasPublishedRows ? "No schedule has been published for this month. Open a new draft to start planning." :
+    stale ? "Source changed since this local draft. Review differences before preparing a replacement." :
     local ? "A local draft exists for this admin, team and month." : "New Affiliate staff are unassigned until mapped locally.";
   $("resume-source").hidden = !local || stale || !source.usable;
-  $("copy-published").disabled = $("blank-source").disabled = !source.usable;
+  const canDraft = source.usable && source.staff.some(person => !person.exclusion);
+  $("blank-source").disabled = !canDraft;
+  $("copy-published").disabled = !canDraft || !source.hasPublishedRows;
   $("source-review").hidden = false;
 }
 async function refresh() {
@@ -93,7 +101,7 @@ async function refresh() {
   }
 }
 function prepare(mode) {
-  if (!source?.usable) return;
+  if (!source?.usable || mode === "published" && !source.hasPublishedRows) return;
   const included = mode === "resume" ? local.included : [...$("source-staff").querySelectorAll("input:checked")].map(i => i.value);
   const shifts = [...$("source-shifts").querySelectorAll("input:checked")].map(i => i.value);
   const model = sourceDraft(source, included, mode !== "new", shifts);
@@ -145,7 +153,7 @@ function endSession(message) {
   reader = makeReader();
   if ($("source-dialog").open) $("source-dialog").close("cancel");
   for (const id of ["source-editor", "source-staff", "source-schedule", "source-issues", "source-shifts"]) $(id).replaceChildren();
-  for (const id of ["source-counts", "draft-info", "source-comparison"]) $(id).textContent = "";
+  for (const id of ["source-counts", "source-warning-summary", "draft-info", "source-comparison"]) $(id).textContent = "";
   showEditor(false);
   $("roster-login").hidden = !enabled;
   $("source-controls").hidden = true;

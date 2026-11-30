@@ -26,6 +26,14 @@
     </div>
     <p id="source-status" role="status" class="muted"></p>
     <section id="source-review" hidden aria-label="Source review">
+      <h2>Prepare Local Draft</h2>
+      <p id="draft-info" role="status"></p>
+      <div class="actions controls">
+        <button id="resume-source" type="button" hidden>Resume Local Draft</button>
+        <button id="blank-source" type="button" class="primary">Open New Draft</button>
+        <button id="copy-published" type="button">Open Published Copy</button>
+      </div>
+      <div id="source-shifts" class="check-grid"></div>
       <h2>Staff Directory</h2>
       <div id="source-staff" class="dialog-table"></div>
       <h2>Published Schedule</h2>
@@ -33,14 +41,6 @@
       <div id="source-schedule" class="dialog-table"></div>
       <ul id="source-issues"></ul>
       <p id="source-warning-summary" class="muted"></p>
-      <h2>Prepare Local Draft</h2>
-      <p id="draft-info" role="status"></p>
-      <div id="source-shifts" class="check-grid"></div>
-      <div class="actions controls">
-        <button id="resume-source" type="button" hidden>Resume Local Draft</button>
-        <button id="copy-published" type="button">Open Published Copy</button>
-        <button id="blank-source" type="button">Open New Draft</button>
-      </div>
     </section>
     <section id="source-editor" hidden aria-label="Local roster editor"></section>
   </main>

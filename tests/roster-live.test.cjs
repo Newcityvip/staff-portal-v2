@@ -552,6 +552,16 @@ test('live-shaped browser encrypts draft autosaves, restores after refresh and e
   assert.doesNotMatch(JSON.stringify(encrypted), /Shared fixture group|A1\|2027-01-03|fixture-pw/);
   assert.ok(!Object.values(storage.local).includes(storage.tab['spv2.roster.tab-session.v2']));
   await page.reload();
+  const resume = page.getByRole('button', { name: 'Resume Local Draft' });
+  await resume.waitFor();
+  assert.equal(await page.locator('#source-editor iframe').count(), 0);
+  const actions = page.getByRole('button', { name: /Resume Local Draft|Open New Draft|Open Published Copy/ });
+  assert.equal(await actions.count(), 3);
+  for (const action of await actions.all()) {
+    assert.ok(await action.evaluate(button => button.getBoundingClientRect().bottom <= innerHeight &&
+      Boolean(button.compareDocumentPosition(document.getElementById('source-staff')) & Node.DOCUMENT_POSITION_FOLLOWING)));
+  }
+  await resume.click();
   await cell.waitFor();
   assert.equal(await cell.textContent(), 'AL');
   assert.equal(traffic.filter(x => x === 'login').length, 1);
@@ -560,6 +570,7 @@ test('live-shaped browser encrypts draft autosaves, restores after refresh and e
   await page.reload();
   await page.getByText(/Session ended/).waitFor();
   await signIn(page);
+  await resume.click();
   await cell.waitFor();
   assert.equal(await cell.textContent(), 'AL');
   const { page: other } = await openBrowser();

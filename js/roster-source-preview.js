@@ -75,9 +75,10 @@ async function paint(result) {
   $("draft-info").textContent = unreadable ? "The encrypted draft could not be read. It has not been overwritten." : !source.usable ?
     (source.issues.length ? "Drafts are blocked by the source issues listed above." : "Drafts require an active working shift and OFF in the source catalog.") :
     !source.staff.some(person => !person.exclusion) ? "No eligible staff were returned for this team and month." :
-    !source.hasPublishedRows ? "No schedule has been published for this month. Open a new draft to start planning." :
     stale ? "Source changed since this local draft. Review differences before preparing a replacement." :
-    local ? "A local draft exists for this admin, team and month." : "New Affiliate staff are unassigned until mapped locally.";
+    local ? "A local draft exists for this admin, team and month." :
+    !source.hasPublishedRows ? "No schedule has been published for this month. Open a new draft to start planning." :
+    "New Affiliate staff are unassigned until mapped locally.";
   $("resume-source").hidden = !local || !source.usable || stale && !vault;
   const canDraft = source.usable && source.staff.some(person => !person.exclusion);
   $("blank-source").disabled = unreadable || !canDraft;
@@ -85,7 +86,7 @@ async function paint(result) {
   $("source-review").hidden = false;
   return true;
 }
-async function refresh(recover = false) {
+async function refresh() {
   if (!(live ? session : loopback) || !$("source-month").value) return;
   const activeReader = reader;
   const team = $("source-team").value, month = $("source-month").value;
@@ -100,7 +101,6 @@ async function refresh(recover = false) {
     status("Last refreshed " + new Date(result.refreshedAt).toLocaleTimeString() + " / Revision " + result.source.revision +
       (result.changed ? " / Source changed; local drafts were not replaced." : ""));
     if (session?.vault) session.vault.write("recent", { team, month }).catch(() => {});
-    if (recover === true && local?.revision === source.revision && !$("resume-source").hidden) prepare("resume");
   } else {
     if (live && result.state === "denied") {
       forgetToken(); return endSession("Access denied or session expired. Sign in again from an approved network.");
@@ -220,7 +220,7 @@ async function resumeWorkspace() {
     $("source-team").value = recent.team;
     $("source-month").value = recent.month;
   }
-  await refresh(true);
+  await refresh();
 }
 function renew(active = session) {
   if (!active || renewal) return renewal;

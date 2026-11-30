@@ -297,6 +297,39 @@ test('independent auth rejects staff and duplicate admins, rate limits bad crede
   assert.equal((await f.send(path, data)).status, 503);
 });
 
+test('roster reads accept the shifted active flag only for named non-working rows with blank column L', async () => {
+  const f = await fixture({ publishing: true });
+  const codes = ['AM', 'AM1', 'PM1', 'PM', 'GY', 'OFF', 'AL', 'UL', 'SL'];
+  f.props.set('ROSTER_TEAM_SHIFT_CODES', JSON.stringify({ Affiliate: codes, CSP: codes }));
+  const makeRule = (code, start, end, l, m) =>
+    [code, start, end, ...Array(8).fill(''), l, m, m ? 'Fixture leave description' : ''];
+  const rules = [
+    makeRule('AM', '06:30', '15:30', 'YES', ''),
+    makeRule('AM1', '09:30', '18:30', 'YES', ''),
+    makeRule('PM1', '12:30', '21:30', 'YES', ''),
+    makeRule('PM', '14:30', '23:30', 'YES', ''),
+    makeRule('GY', '15:00', '02:00', 'YES', ''),
+    ...codes.slice(5).map(code => makeRule(code, '', '', '', 'YES'))
+  ];
+  f.rows['03_Shift_Rules'].splice(1, Infinity, ...rules);
+  const root = await f.auth('root-admin');
+  for (const team of ['Affiliate', 'CSP']) {
+    const response = await f.snapshot(root, team, {}, '2026-12');
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.deepEqual(data.shifts.map(s => s.shift_code), codes);
+    assert.ok(data.shifts.every(s => s.active === 'YES'));
+    assert.equal(data.shifts.find(s => s.shift_code === 'GY').end_time, '02:00:00');
+  }
+  rules[0][11] = '';
+  rules[0][12] = 'YES';
+  assert.equal((await f.snapshot(root, 'Affiliate', {}, '2026-12')).status, 503);
+  rules[0][11] = 'YES';
+  rules[5][11] = 'NO';
+  assert.equal((await f.snapshot(root, 'Affiliate', {}, '2026-12')).status, 503);
+  assert.deepEqual(f.writes, []);
+});
+
 test('live-shaped read projects authorized team, January window and overnight/leave; conflicts block import', async () => {
   const f = await fixture(), token = await f.auth('root-admin');
   const response = await f.snapshot(token);

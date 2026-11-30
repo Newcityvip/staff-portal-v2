@@ -3906,8 +3906,11 @@ function rosterSnapshot(props, team, month) {
   const shifts = shiftRows.slice(1).filter(function (row) {
     return catalog[team].includes(safeUpper(row[0]));
   }).map(function (row) {
-    return { team: team, shift_code: safeUpper(row[0]), start_time: normalizeSheetTime(row[1]),
-      end_time: normalizeSheetTime(row[2]), active: safeUpper(row[11]) };
+    const code = safeUpper(row[0]);
+    // The legacy non-working rows can have their active flag one column to the right.
+    const active = safeUpper(row[11]) || (["OFF", "AL", "UL", "SL"].includes(code) ? safeUpper(row[12]) : "");
+    return { team: team, shift_code: code, start_time: normalizeSheetTime(row[1]),
+      end_time: normalizeSheetTime(row[2]), active: active };
   });
   if (catalog[team].some(function (code) {
     return !shifts.some(function (shift) { return shift.shift_code === code && ["ACTIVE", "YES", "TRUE"].includes(shift.active); });

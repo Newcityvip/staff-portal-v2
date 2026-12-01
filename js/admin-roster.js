@@ -255,7 +255,14 @@ function renderGrid(report) {
   }
   for (const [id, name] of groupPairs(current)) {
     if (!preview && group && group !== id) continue;
+    const shiftOrder = ["AM", "AM1", "PM1", "PM", "GY"];
+    const rank = person => {
+      const counts = shiftOrder.map(code => current.dates.filter(date => current.draft.cells[key(person.id, date)] === code).length);
+      return Math.max(...counts) ? counts.indexOf(Math.max(...counts)) : shiftOrder.length;
+    };
     const people = current.people.filter(person => person.group === id);
+    // Keep editing rows stable; organize the final review by primary shift.
+    if (preview) people.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
     const body = table.createTBody(), heading = body.insertRow();
     heading.append(make("th", name + " / " + people.length, { class: "group-label", scope: "rowgroup" }));
     heading.append(make("td", "", { class: "group-band", colspan: current.dates.length + 1 }));
@@ -345,8 +352,10 @@ function render() {
   renderGrid(report);
   updateSelection();
   if (showReport) renderReport(report, issues);
-  $("preview").disabled = Boolean(!preview && issues.errors.length);
-  $("preview").title = $("preview").disabled ? "Resolve blocking validation issues before preview" : "";
+  $("preview").disabled = false;
+  $("preview").title = "Review the current draft; confirmation remains subject to validation";
+  $("confirm").disabled = Boolean(issues.errors.length);
+  $("confirm").title = issues.errors.length ? "Resolve blocking validation issues before confirmation" : "";
   $("confirmation-blockers").hidden = preview || !issues.errors.length;
   const confirmationStatus = $("confirmation-status");
   confirmationStatus.hidden = !preview && !issues.errors.length;

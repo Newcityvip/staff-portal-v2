@@ -104,7 +104,7 @@ export function sourceDraft(source, include = [], usePublished = true, generatio
   const model = { people, groups: config ? config.groups.filter(g => !g.archivedFrom || g.archivedFrom > month).map(g => ({ ...g, team })) :
     structuredClone(brandGroups[team]), catalogs: { [team]: catalog }, memberships: config ? structuredClone(config.memberships) :
     team === "CSP" ? people.map(p => ({ id: p.id, group: "csp", from: month })) : [],
-    drafts: {}, snapshots: [], leave: {}, leaveOrigin: "published", transitions: { [team]: [] } };
+    drafts: {}, snapshots: [], leave: {}, leaveOrigin: "published", transitions: { [team]: team === "Affiliate" ? [["AM", "AM1"], ["AM1", "PM1"], ["PM1", "PM"]] : [] } };
   for (const period of [previousMonth(month), month, nextMonth(month)]) {
     const draft = draftFor(model, team, period);
     for (const person of people) for (const date of datesFor(period)) {

@@ -44,7 +44,7 @@ export function seed() {
 }
 export const draftKey = (team, month) => team + "|" + month;
 export const newDraft = () => ({ cells: {}, locks: {}, staffLocks: {}, coverage: {}, demand: {}, preferences: {},
-  sources: {}, leaveOverrides: {}, leaveAudit: [],
+  sources: {}, relief: {}, leaveOverrides: {}, leaveAudit: [],
   rules: { offPolicy: "paired", weeklyOff: 2, maxRun: 6, rest: 11, fair: true }, revision: 0 });
 export function draftFor(model, team, month) {
   const id = draftKey(team, month);
@@ -57,6 +57,7 @@ export function draftFor(model, team, month) {
       }
     }
   }
+  model.drafts[id].relief ??= {};
   return model.drafts[id];
 }
 export function groupMatches(model, id, month) {
@@ -104,7 +105,7 @@ export function snapshot(context) {
     .filter(k => leave[k]).map(k => [k, leave[k]]));
   return structuredClone({ team, month, dates, people, groups, catalog, revision: draft.revision, cells: draft.cells,
     planning: { coverage: draft.coverage, demand: draft.demand || {}, rules: draft.rules, preferences: draft.preferences, leave: leaveForScope,
-      sources: draft.sources, leaveOverrides: draft.leaveOverrides, leaveAudit: draft.leaveAudit } });
+      sources: draft.sources, relief: draft.relief || {}, leaveOverrides: draft.leaveOverrides, leaveAudit: draft.leaveAudit } });
 }
 export const isManualLock = (context, id, date) => Boolean(context.draft.staffLocks[id] || context.draft.locks[key(id, date)]);
 export const importedLeave = (context, k) => context.approvedLeave?.[k] || context.leave[k] || context.draft.leaveOverrides?.[k]?.original;
@@ -114,7 +115,8 @@ export const blankHoldShift = { id: "", kind: "hold" };
 export const protectedNonWork = (context, k) => Boolean(context.leave[k] || isLeaveCell(context, k) || heldBlank(context, k));
 export const isLocked = (context, id, date) => {
   const k = key(id, date);
-  return Boolean(context.leave[k] || context.draft.leaveOverrides?.[k] || isLeaveCell(context, k) || isManualLock(context, id, date));
+  return Boolean(context.leave[k] || context.draft.leaveOverrides?.[k] || context.draft.relief?.[k] ||
+    isLeaveCell(context, k) || isManualLock(context, id, date));
 };
 export function assignmentSource(context, k) {
   if (context.draft.leaveOverrides?.[k]) return "overridden";
@@ -123,6 +125,7 @@ export function assignmentSource(context, k) {
   return context.draft.sources?.[k] || (context.draft.cells[k] ? "legacy" : "");
 }
 export function assignCell(draft, k, value, source = "manual") {
+  if (value !== draft.cells[k]) delete draft.relief?.[k];
   if (value) { draft.cells[k] = value; draft.sources[k] = source; }
   else { delete draft.cells[k]; delete draft.sources[k]; }
 }
@@ -156,7 +159,7 @@ export function resetRosterScope(draft, original, ids, dates, { whole = false, g
       else delete draft[field][k];
     }
   };
-  for (const field of ["cells", "locks", "sources", "leaveOverrides"]) restoreKeys(field, keys);
+  for (const field of ["cells", "locks", "sources", "relief", "leaveOverrides"]) restoreKeys(field, keys);
   for (const field of ["staffLocks", "preferences"]) restoreKeys(field, staff);
   draft.leaveAudit = [...draft.leaveAudit.filter(e => !keys.has(e.k)), ...structuredClone(original.leaveAudit.filter(e => keys.has(e.k)))]
     .sort((a, b) => a.at.localeCompare(b.at));
@@ -242,6 +245,7 @@ export function migrate(saved) {
   for (const draft of Object.values(model.drafts)) {
     draft.demand ??= {};
     draft.sources ??= {};
+    draft.relief ??= {};
     draft.leaveOverrides ??= {};
     draft.leaveAudit ??= [];
     for (const rule of Object.values(draft.coverage)) if (rule && typeof rule === "object") rule.max = optionalLimit(rule.max);

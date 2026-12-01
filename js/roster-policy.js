@@ -1,4 +1,4 @@
-import { coverage, dateAt, dayIndex, heldBlank, key, optionalLimit, totals, weekday, weekdays } from "./roster-model.js";
+import { dateAt, dayIndex, heldBlank, key, optionalLimit, protectedNonWork, totals, weekday, weekdays } from "./roster-model.js";
 import { alignment, allPairs, boundary, calendarWeeks, demandRule, monday, offCapacity, phasesFor } from "./roster-weekly.js";
 
 export const priorities = ["Low", "Normal", "High", "Highest"];
@@ -26,24 +26,44 @@ export function staffRules(context, id) {
 }
 export const eligible = (pref, shift) => shift.kind !== "work" ||
   (!pref.fixed || pref.fixed === shift.id) && (!pref.allowed?.length || pref.allowed.includes(shift.id));
+export function validRelief(context, person, date, entry, code) {
+  const shift = context.catalog.find(s => s.id === code);
+  const k = person && key(person.id, date);
+  return Boolean(entry && person?.team === context.team && !context.conflicts?.includes(person.id) &&
+    person.group === entry.from && entry.from !== entry.to && entry.shift === code && context.dates.includes(date) &&
+    context.groups.some(g => g.id === entry.from && g.team === context.team) &&
+    context.groups.some(g => g.id === entry.to && g.team === context.team) && shift?.kind === "work" &&
+    !context.draft.leaveOverrides?.[k] && !protectedNonWork(context, k) && eligible(staffRules(context, person.id), shift) &&
+    coverageRule(context, entry.from, date, code).enabled && coverageRule(context, entry.to, date, code).enabled);
+}
+export function coverageGroup(context, person, date, cells = context.draft.cells) {
+  const k = key(person.id, date), entry = context.draft.relief?.[k];
+  return entry && validRelief(context, person, date, entry, cells[k]) ? entry.to : person.group;
+}
 export function coverageReport(context, cells) {
   const shifts = context.catalog.filter(s => s.kind === "work");
   const groups = [...context.groups, { id: "unassigned", name: "Unassigned" }];
+  const byDate = new Map(context.dates.map(date => {
+    const bucket = new Map(groups.map(g => [g.id, { counts: Object.create(null), available: 0 }]));
+    for (const person of context.people) {
+      const k = key(person.id, date), code = cells[k];
+      const group = bucket.get(coverageGroup(context, person, date, cells));
+      if (!group) continue;
+      if (code) group.counts[code] = (group.counts[code] || 0) + 1;
+      if (!context.leave[k] && !heldBlank(context, k) && !context.catalog.some(s => s.kind === "leave" && s.id === code)) group.available++;
+    }
+    return [date, bucket];
+  }));
   const daily = groups.flatMap(group => {
-    const people = context.people.filter(p => p.group === group.id);
-    const counts = coverage(people, context.dates, cells);
-    return context.dates.map((date, i) => {
+    return context.dates.map(date => {
       const demand = demandRule(context, group.id, date);
-      const available = people.filter(p => {
-        const k = key(p.id, date);
-        return !context.leave[k] && !heldBlank(context, k) && !context.catalog.some(shift => shift.kind === "leave" && shift.id === cells[k]);
-      }).length;
-      const shiftCounts = shifts.map(shift => ({ id: shift.id, count: counts[i][shift.id] || 0,
+      const { counts, available } = byDate.get(date).get(group.id);
+      const shiftCounts = shifts.map(shift => ({ id: shift.id, count: counts[shift.id] || 0,
         ...coverageRule(context, group.id, date, shift.id) }));
       const working = shiftCounts.reduce((sum, shift) => sum + shift.count, 0);
-      const off = counts[i].OFF || 0;
+      const off = counts.OFF || 0;
       const min = shiftCounts.reduce((sum, shift) => sum + shift.min, 0);
-      return { group: group.id, name: group.name, date, demand, available, working, off, counts: counts[i], shifts: shiftCounts,
+      return { group: group.id, name: group.name, date, demand, available, working, off, counts, shifts: shiftCounts,
         cap: offCapacity(demand, available, min),
         shortfall: Math.max(demand.minWork - working, shiftCounts.reduce((sum, s) => sum + Math.max(0, s.min - s.count), 0)),
         alignment: alignment(demand, available, off) };

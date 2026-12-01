@@ -14,11 +14,14 @@ const safeCsv = value => {
 export function rosterCsv(snapshot, group = "") {
   const rows = [["schedule_month", "schedule_date", "staff_id", "login_id", "full_name", "team",
     "shift_code", "start_time", "end_time", "status", "notes"]];
+  const names = new Map(snapshot.groups.map(g => [g.id, g.name]));
   for (const person of snapshot.people.filter(p => !group || p.group === group)) {
     for (const date of snapshot.dates) {
       const k = key(person.id, date), shift = snapshot.catalog.find(s => s.id === snapshot.cells[k]);
       if (!shift) continue;
-      const note = snapshot.planning?.leaveOverrides?.[k] ? " / APPROVED LEAVE OVERRIDE" : "";
+      const leave = snapshot.planning?.leaveOverrides?.[k] ? " / APPROVED LEAVE OVERRIDE" : "";
+      const relief = snapshot.planning?.relief?.[k], destination = relief && names.get(relief.to);
+      const note = leave + (destination ? " / Planning relief: " + destination : "");
       rows.push([snapshot.month, date, person.id, person.login, person.name, snapshot.team, shift.id,
         shift.start, shift.end, shift.kind === "work" ? "WORKING" : shift.id, "SYNTHETIC PROTOTYPE - DO NOT UPLOAD" + note]);
     }
@@ -43,7 +46,9 @@ export async function workbookBytes(ExcelJS, snapshot, group = "") {
   book.title = "Synthetic roster prototype";
   book.creator = "Staff Portal V2";
   const fill = argb => ({ type: "pattern", pattern: "solid", fgColor: { argb } });
-  const used = new Set(["legend", "planning summary", "leave audit"]);
+  const used = new Set(["legend", "planning summary", "leave audit", "date-specific relief"]);
+  const planning = snapshot.planning;
+  const report = planning && coverageReport({ ...snapshot, draft: planning, leave: planning.leave }, snapshot.cells);
   function sheetName(name) {
     const base = name.replace(/[\\/*?:[\]]/g, " ").replace(/^'+|'+$/g, "").trim().slice(0, 25) || "Roster";
     let title = base, n = 2;
@@ -51,7 +56,7 @@ export async function workbookBytes(ExcelJS, snapshot, group = "") {
     used.add(title.toLowerCase());
     return title;
   }
-  function addSheet(name, people) {
+  function addSheet(name, people, groupId = "") {
     const sheet = book.addWorksheet(sheetName(name), { views: [{ state: "frozen", xSplit: 3, ySplit: 3 }] });
     sheet.addRow(["SYNTHETIC PROTOTYPE - DO NOT UPLOAD", snapshot.month, "Draft revision " + snapshot.revision]);
     sheet.addRow(["Staff", "Staff ID", "Group", ...snapshot.dates.map(date => new Date(date + "T00:00:00Z")), "Working", "OFF", "Leave"]);
@@ -77,12 +82,13 @@ export async function workbookBytes(ExcelJS, snapshot, group = "") {
       });
     }
     sheet.addRow(["Daily coverage"]);
-    const counts = coverage(people, snapshot.dates, snapshot.cells);
+    const counts = report && groupId ? report.daily.filter(d => d.group === groupId).map(d => d.counts) :
+      coverage(people, snapshot.dates, snapshot.cells);
     for (const shift of snapshot.catalog) sheet.addRow([shift.id, "", "", ...counts.map(count => count[shift.id] || 0)]);
   }
   if (!group) addSheet("Combined roster", snapshot.people);
   for (const g of [...snapshot.groups, { id: "unassigned", name: "Unassigned" }]) {
-    if (!group || group === g.id) addSheet(g.name, snapshot.people.filter(p => p.group === g.id));
+    if (!group || group === g.id) addSheet(g.name, snapshot.people.filter(p => p.group === g.id), g.id);
   }
   const legend = book.addWorksheet("Legend");
   legend.columns = [{ width: 44 }, { width: 14 }, { width: 14 }, { width: 14 }];
@@ -92,10 +98,8 @@ export async function workbookBytes(ExcelJS, snapshot, group = "") {
     const row = legend.addRow([shift.id, shift.kind, shift.start, shift.end]);
     row.getCell(1).fill = fill("FF" + shift.color.slice(1).toUpperCase());
   }
-  if (snapshot.planning) {
-    const { planning } = snapshot;
+  if (planning) {
     const sheet = book.addWorksheet("Planning summary", { views: [{ state: "frozen", ySplit: 2 }] });
-    const report = coverageReport({ ...snapshot, draft: planning, leave: planning.leave }, snapshot.cells);
     const working = snapshot.catalog.filter(shift => shift.kind === "work");
     sheet.addRow(["SYNTHETIC PROTOTYPE DATA", snapshot.month, "Draft revision " + snapshot.revision]);
     sheet.addRow(["Group", "Date", ...working.map(s => s.id), "Work", "OFF", "AL", "SL", "UL", "OFF capacity", "Shortfall"]);
@@ -116,6 +120,19 @@ export async function workbookBytes(ExcelJS, snapshot, group = "") {
     for (const person of report.staff.filter(p => !group || p.group === group)) sheet.addRow([person.name, person.id, person.work,
       person.off, person.mix.AL || 0, person.mix.SL || 0, person.mix.UL || 0, person.compliant + "/" + person.weeks,
       person.maxStreak, person.transitions, person.preferred + "/" + person.opportunities]);
+  }
+  const relief = Object.entries(planning?.relief || {}).filter(([, item]) => !group || [item.from, item.to].includes(group));
+  if (relief.length) {
+    const names = new Map(snapshot.groups.map(g => [g.id, g.name]));
+    const people = new Map(snapshot.people.map(p => [p.id, p.name]));
+    const sheet = book.addWorksheet("Date-specific relief");
+    sheet.addRow(["Planning only - schedule upload does not store group relief"]);
+    sheet.addRow(["Staff", "Date", "Original group", "Temporary group", "Shift"]);
+    for (const [k, entry] of relief) {
+      const [id, date] = k.split("|");
+      sheet.addRow([people.get(id) || id, date, names.get(entry.from), names.get(entry.to), entry.shift]);
+    }
+    [31, 14, 24, 24, 12].forEach((width, i) => { sheet.getColumn(i + 1).width = width; });
   }
   const audit = auditRows(snapshot, group);
   if (audit.length) {

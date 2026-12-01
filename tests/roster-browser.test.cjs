@@ -36,6 +36,65 @@ const applyGenerated = async page => {
   await page.getByRole('button', { name: 'Apply candidate' }).click();
 };
 
+test('candidate relief requires explicit approval and preserves the original group in the browser', async () => {
+  const { context, page, external, errors } = await open(1390);
+  try {
+    const { seed, contextFor, key, weekday, storageKey } = await import('../js/roster-model.js');
+    const model = seed(), day = '2026-12-01', old = 'SYN-001', next = 'SYN-011', third = 'SYN-012';
+    model.people = model.people.filter(p => [old, next, third].includes(p.id));
+    model.groups.push({ id: 'pkr', name: 'PKR', team: 'Affiliate' });
+    model.memberships.find(m => m.id === third).group = 'pkr';
+    const scope = contextFor(model, 'Affiliate', '2026-12');
+    for (const person of scope.people) for (const date of scope.dates) {
+      scope.draft.cells[key(person.id, date)] = [0, 6].includes(weekday(date)) ? 'OFF' : person.id === next ? 'AM1' : 'AM';
+    }
+    scope.draft.demand['new|' + day] = { minWork: 1 };
+    scope.draft.coverage['pkr|' + day + '|AM1'] = { min: 1, target: 1, max: 1 };
+    scope.draft.coverage['pkr|' + day + '|AM'] = { enabled: false };
+    await page.evaluate(({ storageKey, model }) => localStorage.setItem(storageKey,
+      JSON.stringify({ schema: 3, model, team: 'Affiliate', month: '2026-12' })), { storageKey, model });
+    await page.reload();
+    await page.locator('#empty-only').check();
+    await page.click('#generate');
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByRole('button', { name: 'Test Date-Specific Relief' }).click();
+    await dialog.getByLabel('NEW Brands', { exact: true }).check();
+    await dialog.getByRole('button', { name: 'Find Relief' }).click();
+    await dialog.getByText(/No eligible date-specific moves/).waitFor();
+    await dialog.getByRole('button', { name: 'Back to candidates' }).click();
+    await dialog.getByRole('button', { name: 'Test Date-Specific Relief' }).click();
+    await dialog.getByRole('button', { name: 'Find Relief' }).click();
+    await dialog.getByRole('heading', { name: 'Review date-specific relief' }).waitFor();
+    await dialog.getByRole('row', { name: /Avery Vale.*2026-12-01.*OLD Brands.*NEW Brands.*AM/ }).waitFor();
+    await dialog.getByRole('row', { name: /Kit Birch.*2026-12-01.*NEW Brands.*PKR.*AM1/ }).waitFor();
+    assert.equal(await cell(page, old, day).getAttribute('data-relief'), '');
+    await dialog.getByRole('button', { name: 'Review Combined Candidate' }).click();
+    assert.equal(await cell(page, old, day).getAttribute('data-relief'), '');
+    await dialog.getByRole('button', { name: 'Approve Candidate and Relief' }).click();
+    await dialog.getByRole('heading', { name: 'Date-specific relief applied' }).waitFor();
+    await dialog.getByRole('button', { name: 'Continue Editing' }).click();
+    const donor = cell(page, old, day), recipient = cell(page, next, day);
+    assert.equal(await donor.getAttribute('data-relief'), 'new');
+    assert.equal(await recipient.getAttribute('data-relief'), 'pkr');
+    assert.equal(await donor.locator('xpath=ancestor::tbody').getByText(/OLD Brands \/ 1/).count(), 1);
+    assert.match(await page.locator('#validation-title').textContent(), /0 blocking/);
+    await page.click('#undo');
+    assert.equal(await donor.getAttribute('data-relief'), '');
+    assert.match(await page.locator('#validation-title').textContent(), /1 blocking/);
+    await page.click('#redo');
+    assert.equal(await donor.getAttribute('data-relief'), 'new');
+    await donor.click();
+    await page.selectOption('#assignment', 'OFF');
+    await page.click('#apply');
+    assert.equal(await donor.textContent(), 'AM');
+    assert.equal(await donor.getAttribute('data-relief'), 'new');
+    await page.getByText(/Review or remove date-specific relief before editing/).waitFor();
+    assert.deepEqual(external, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test('desktop editing, bulk selection, copy/paste, undo/redo, locks and draft restore', async () => {
   const { context, page, external, errors } = await open(1390);
   try {

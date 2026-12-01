@@ -156,8 +156,10 @@ test('a diagnostic export can replay staff allocated to a persisted UUID brand g
   const result = generateCandidates(replay.context, replay.options);
   assert.equal(result.status, 'feasible');
   assert.equal(result.candidates[0].completed, 31);
-  const legacy = createDiagnosticBundle(ctx, { ...oldOptions, group }).replace('spv2-roster-diagnostic-2', 'spv2-roster-diagnostic-1');
-  assert.deepEqual(readDiagnosticBundle(legacy), replay);
+  const legacy = JSON.parse(createDiagnosticBundle(ctx, { ...oldOptions, group }));
+  legacy.format = 'spv2-roster-diagnostic-1';
+  delete legacy.context.draft.relief;
+  assert.deepEqual(readDiagnosticBundle(JSON.stringify(legacy)), replay);
   const broken = JSON.parse(createDiagnosticBundle(ctx, oldOptions));
   broken.context.people[0].group = 'unknown-group';
   assert.throws(() => readDiagnosticBundle(JSON.stringify(broken)), /not a supported/i);

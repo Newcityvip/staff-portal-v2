@@ -1,6 +1,6 @@
 import { blankHoldShift, dateAt, dayIndex, heldBlank, isLocked, key, protectedNonWork, totals,
   weekday, weekdays, datesFor, previousMonth } from "./roster-model.js";
-import { coverageKey, coverageReport, coverageRule, eligible, staffRules, validCoverage } from "./roster-policy.js";
+import { coverageGroup, coverageKey, coverageReport, coverageRule, eligible, staffRules, validCoverage, validRelief } from "./roster-policy.js";
 import { alignment, allPairs, boundary, calendarWeeks, demandRule, desiredOff, endingPhase, monday, offCapacity,
   offRange, pairedPolicy, pairNames, phaseIndices, phasesFor, validDemand, weekMasks, weekOf, weekOffset, workloads } from "./roster-weekly.js";
 import { optimizeMonth } from "./roster-optimize.js";
@@ -115,10 +115,13 @@ function generationScope(context, { group = "", people } = {}) {
 }
 export function staffingPreflight(context, options = {}) {
   const { selected, groups } = generationScope(context, options);
+  const relief = Object.keys(context.draft.relief || {}).length
+    ? coverageReport(context, context.draft.cells).daily : null;
   const empty = groups.filter(id => id !== "unassigned" && !context.people.some(p => p.group === id))
     .map(id => {
-      const days = context.dates.map(date => Math.max(pairedPolicy(context) ? demandRule(context, id, date).minWork : 0,
-        context.catalog.filter(s => s.kind === "work").reduce((sum, s) => sum + coverageRule(context, id, date, s.id).min, 0)));
+      const days = relief ? relief.filter(day => day.group === id).map(day => day.shortfall) :
+        context.dates.map(date => Math.max(pairedPolicy(context) ? demandRule(context, id, date).minWork : 0,
+          context.catalog.filter(s => s.kind === "work").reduce((sum, s) => sum + coverageRule(context, id, date, s.id).min, 0)));
       return { id, name: context.groups.find(g => g.id === id)?.name, peak: Math.max(0, ...days),
         slots: days.reduce((sum, n) => sum + n, 0) };
     }).filter(group => group.slots > 0);
@@ -251,6 +254,10 @@ export function validate(context, cells = context.draft.cells, scope = {}) {
       const k = key(person.id, date), value = cells[k], shift = catalog.get(value) || (!value && heldBlank(context, k) ? blankHoldShift : null);
       const label = person.name + " on " + date;
       const ref = { cell: k };
+      const relief = context.draft.relief?.[k];
+      if (relief && !validRelief(context, person, date, relief, value)) {
+        put(errors, "relief", "Date-specific relief is no longer eligible: " + label, ref);
+      }
       if (Array.isArray(value)) put(errors, "duplicate", "Duplicate assignments: " + label, ref);
       else if (!value) put(errors, "missing", "Missing assignment: " + label, ref);
       else if (!shift) put(errors, "invalid", "Invalid shift: " + label, ref);
@@ -311,8 +318,9 @@ export function diagnose(context, options = {}) {
     const days = [];
     const fixed = (p, date) => {
       const k = key(p.id, date), saved = context.draft.cells[k];
-      return { saved, locked: isLocked(context, p.id, date), outside: !selected.has(p.id), leave: context.leave[k],
-        retained: Boolean(!selected.has(p.id) || isLocked(context, p.id, date) || options.keepAssigned && saved) };
+      const outside = p.group !== group || !selected.has(p.id);
+      return { saved, locked: isLocked(context, p.id, date), outside, leave: context.leave[k],
+        retained: Boolean(outside || isLocked(context, p.id, date) || options.keepAssigned && saved) };
     };
     const masks = new Map();
     for (const p of people.filter(person => selected.has(person.id))) {
@@ -374,7 +382,9 @@ export function diagnose(context, options = {}) {
     }
     for (const date of context.dates) {
       const rule = demandRule(context, group, date), settings = shifts.map(shift => coverageRule(context, group, date, shift.id));
-      const slots = people.map(p => {
+      const credited = Object.keys(context.draft.relief || {}).length
+        ? context.people.filter(p => coverageGroup(context, p, date) === group) : people;
+      const slots = credited.map(p => {
         const entry = fixed(p, date), mask = masks.get(p.id)?.get(weekOf(date));
         const codes = entry.leave && !entry.outside ? [] : entry.retained ? [entry.saved] :
           mask && !(mask & phasesFor(date, false)) ? [] :
@@ -391,7 +401,7 @@ export function diagnose(context, options = {}) {
       const min = settings.reduce((sum, entry) => sum + entry.min, 0);
       const off = slots.filter(s => s.mandatoryOff).length;
       const ref = { group, date, setting: "demand", coverage: [group, date, "OFF"] };
-      const cap = offCapacity(rule, people.filter(p => !protectedNonWork(context, key(p.id, date))).length, min);
+      const cap = offCapacity(rule, credited.filter(p => !protectedNonWork(context, key(p.id, date))).length, min);
       const valid = settings.every(validCoverage) && (!paired || validDemand(rule));
       const permitted = valid ? coverageMatching(slots, shifts.map((s, i) => ({ id: s.id, limit: settings[i].max ?? available }))) : available;
       const leave = people.filter(p => selected.has(p.id) && (() => {
@@ -399,9 +409,10 @@ export function diagnose(context, options = {}) {
         return entry.leave || entry.retained && catalog.get(entry.saved)?.kind === "leave";
       })()).length;
       const holds = people.filter(p => selected.has(p.id) && heldBlank(context, key(p.id, date))).length;
-      const outsideWork = people.filter(p => !selected.has(p.id) && catalog.get(context.draft.cells[key(p.id, date)])?.kind === "work").length;
+      const outsideWork = credited.filter(p => fixed(p, date).outside && catalog.get(context.draft.cells[key(p.id, date)])?.kind === "work").length;
+      const outbound = people.filter(p => selected.has(p.id) && coverageGroup(context, p, date) !== group).length;
       const floor = Math.max(min, rulesMinimum(paired, rule));
-      days.push({ date, cap, permitted, floor, leave, holds, outsideWork, valid });
+      days.push({ date, cap, permitted, floor, leave, holds, outsideWork, outbound, valid });
       if (valid && floor > permitted && permitted < available) add("daily-work-capacity",
         "Shift caps and eligibility permit fewer assignments than the daily minimum",
         { group, date, setting: "coverage" }, floor + " required", permitted + " permitted (" + available + " potentially available)",
@@ -443,7 +454,7 @@ export function diagnose(context, options = {}) {
           if (s.enabled && Number.isInteger(s.max) && s.max >= s.min && s.target > s.max) propose("target", s.max, "Bring the optional target within the configured cap; minimum unchanged.");
         } else if (s.min > possible) add("eligible-coverage", "Too few eligible staff for the shift minimum", shiftRef, s.min, possible,
           people.length === 1 && off ?
-            people[0].name + " is required OFF. Test a month-only eligible relief transfer without reducing coverage in its original group." :
+            people[0].name + " is required OFF. Test date-specific relief without reducing required coverage in the original group." :
             "Review shift eligibility, fixed assignments or brand allocation.");
         else if (s.target > possible) {
           add("target", "Optional target exceeds eligible staff", shiftRef, s.target, possible, "Review optional target or eligibility.", "Preference");
@@ -468,7 +479,8 @@ export function diagnose(context, options = {}) {
         "Review daily OFF caps, working minimums, leave and shift coverage.");
       if (!week.every(day => day.valid)) continue;
       const sum = field => week.reduce((total, day) => total + day[field], 0);
-      const leave = sum("leave"), holds = sum("holds"), outside = sum("outsideWork"), nonOff = selectedCount * dates.length - leave - holds + outside;
+      const leave = sum("leave"), holds = sum("holds"), outside = sum("outsideWork"),
+        nonOff = selectedCount * dates.length - leave - holds - sum("outbound") + outside;
       const leastWork = nonOff - maxOff, mostWork = nonOff - minOff;
       const permitted = sum("permitted"), floor = sum("floor");
       const ref = { group, date: week[0].date, end: week.at(-1).date, setting: "coverage" };
@@ -791,6 +803,7 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
   for (const [groupIndex, id] of groups.entries()) {
     const people = context.people.filter(p => p.group === id);
     const config = context.dates.map(date => shifts.map(s => coverageRule(context, id, date, s.id)));
+    const credited = context.dates.map(date => context.people.filter(p => coverageGroup(context, p, date) === id));
     const paired = pairedPolicy(context);
     const selectedCount = people.filter(person => selected.has(person.id)).length;
     const edges = people.map(person => paired ? boundary(context, person.id) : null);
@@ -798,7 +811,7 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
     const states = people.map((person, i) => initialState(context, person, edges[i], preferences[i]));
     const demands = context.dates.map((date, i) => {
       const rule = demandRule(context, id, date);
-      const available = people.filter(person => !protectedNonWork(context, key(person.id, date))).length;
+      const available = credited[i].filter(person => !protectedNonWork(context, key(person.id, date))).length;
       const cap = offCapacity(rule, available, config[i].reduce((sum, entry) => sum + entry.min, 0));
       return { rule, available, cap };
     });
@@ -807,7 +820,7 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
       const limits = config[index];
       if (limits.some(rule => !validCoverage(rule))) return { status: "infeasible", code: "coverage",
         reason: name + " has an invalid minimum, target, maximum or priority on " + date };
-      const available = people.filter(person => !protectedNonWork(context, key(person.id, date))).length;
+      const available = demands[index].available;
       if (limits.reduce((n, rule) => n + rule.min, 0) > available) return { status: "infeasible", code: "staffing",
         reason: name + ": minimum coverage exceeds available staff on " + date + ". Review minimums, eligibility or a manual transfer." };
       if (paired && (!validDemand(demands[index].rule) || demands[index].rule.minWork > available)) return {
@@ -883,7 +896,7 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
         const choices = outside ? [catalog.get(saved)] : leave ? [catalog.get(leave)] : locked || (keepAssigned && saved) ?
           [catalog.get(saved) || (heldBlank(context, k) ? blankHoldShift : null)] :
           [off, ...shifts.filter((s, i) => settings[i].enabled && eligible(pref, s))];
-        return { n, k, outside, choices: choices.filter(s => outside || s && eligible(pref, s)).map(shift => ({
+        return { n, k, outside, credit: credited[index].includes(person), choices: choices.filter(s => outside || s && eligible(pref, s)).map(shift => ({
           shift, ...(outside ? { next: states[n] } : advance(states[n], date, shift, pref))
         })).filter(option => !option.problems?.length) };
       }).sort((a, b) => a.choices.length - b.choices.length ||
@@ -894,12 +907,13 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
           { staff: people[entry.n].name, cell: entry.k, current: context.draft.cells[entry.k] || "Blank", available: 0 });
         return false;
       }
-      const counts = shifts.map(() => 0), next = [];
-      let assignedOff = 0, working = 0;
+      const inbound = credited[index].filter(p => p.group !== id).map(p => context.draft.cells[key(p.id, date)]);
+      const counts = shifts.map(s => inbound.filter(code => code === s.id).length), next = [];
+      let assignedOff = 0, working = counts.reduce((sum, count) => sum + count, 0);
       function assign(i) {
         if (++steps > budget || (steps % 64 === 0 && performance.now() >= deadline)) { stopped = true; return false; }
         if (steps % 4096 === 0) progress?.({ steps, date, group: id });
-        const remaining = options.slice(i);
+        const remaining = options.slice(i).filter(entry => entry.credit);
         for (const [n, rule] of settings.entries()) {
           const needed = rule.min - counts[n];
           const shift = shifts[n].id, ref = { shift, setting: "coverage", coverage: [id, date, shift] };
@@ -926,7 +940,7 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
         const prior = priorDates[index] && context.previous[key(people[entry.n].id, priorDates[index])];
         function rank(choice) {
           if (!choice.shift) return 0;
-          const n = shifts.indexOf(choice.shift);
+          const n = entry.credit ? shifts.indexOf(choice.shift) : -1;
           if (n >= 0 && counts[n] < settings[n].min) return 1000 + settings[n].priority;
           const pattern = strategy === "previous" && choice.shift.id === prior ? 30 : 0;
           if (paired && choice.shift.kind === "off") {
@@ -959,7 +973,7 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
         }
         const ordered = [...entry.choices].sort((a, b) => rank(b) - rank(a));
         for (const choice of ordered) {
-          const n = shifts.indexOf(choice.shift);
+          const n = entry.credit ? shifts.indexOf(choice.shift) : -1;
           const regularOff = choice.shift?.kind === "off";
           if (paired && regularOff && assignedOff >= (demand.rule.maxOff ?? Infinity)) {
             track(index, "Daily OFF cap pruned a search branch", { setting: "demand", current: demand.rule.maxOff, available: assignedOff + 1 });

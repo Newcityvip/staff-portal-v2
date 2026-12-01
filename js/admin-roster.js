@@ -4,7 +4,7 @@ import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAss
 import { adjustmentTrial, recoveryValidation, reliefTargets, staffingPreflight, validate } from "./roster-generator.js";
 import { downloadRoster } from "./roster-export.js";
 import { asCoverage, coverageKey, coverageReport, priorities, validCoverage } from "./roster-policy.js";
-import { defaultDemand, demandKey, pairNames, validDemand, workloads } from "./roster-weekly.js";
+import { boundary, calendarWeeks, defaultDemand, demandKey, offRange, pairNames, validDemand, weekMasks, workloads } from "./roster-weekly.js";
 import { createDiagnosticBundle, diagnosticMaxBytes, readDiagnosticBundle } from "./roster-diagnostic-bundle.js";
 
 const $ = id => document.getElementById(id);
@@ -678,14 +678,19 @@ function demandDialog(initialGroup = group, initialDate = "") {
   function showCapacity() {
     const report = coverageReport(current, current.draft.cells);
     const rows = report.daily.filter(day => day.group === scope.value);
-    const required = current.people.filter(person => person.group === scope.value).length * 2;
+    const members = current.people.filter(person => person.group === scope.value)
+      .map(person => weekMasks(current, person, boundary(current, person.id), $("empty-only").checked));
     const weeks = [];
-    for (let i = 0; i + 6 < rows.length; i++) {
-      const week = rows.slice(i, i + 7), slots = week.reduce((sum, day) => sum + day.cap, 0);
-      weeks.push([week[0].date + " to " + week.at(-1).date, required, slots, slots < required ? "Insufficient" : "Aggregate only"]);
+    for (const [week, dates] of calendarWeeks(current.dates)) {
+      const slots = rows.filter(day => dates.includes(day.date)).reduce((sum, day) => sum + day.cap, 0);
+      const ranges = members.map(masks => offRange(dates, masks.get(week)));
+      const min = ranges.reduce((sum, range) => sum + (range?.[0] ?? 0), 0), max = ranges.reduce((sum, range) => sum + (range?.[1] ?? 0), 0);
+      weeks.push([dates[0] + " to " + dates.at(-1), ranges.some(range => !range) ? "No compatible pair" :
+        min === max ? min : min + "-" + max, slots,
+        ranges.some(range => !range) ? "Blocked" : slots < min ? "Insufficient" : "Aggregate only"]);
     }
     capacity.replaceChildren(make("h3", "Weekly OFF capacity"), reportTable(["Dates", "Required", "Available", "Capacity check"], weeks),
-      make("p", "Capacity totals are not proof of feasible OFF pairs or shift coverage."));
+      make("p", "Monday-Sunday weeks. For split weeks, counts show only the days in this month, accounting for known adjacent schedules. Capacity totals are not proof of feasible OFF pairs or shift coverage."));
   }
   const refresh = () => {
     table.tBodies[0]?.remove();
@@ -747,8 +752,9 @@ function preferencesDialog(initialStaff) {
     };
     const selectedValues = block => [...block.querySelectorAll("input:checked")].map(c => c.value);
     const allowed = choices(shifts, pref.allowed || []);
-    const offPair = choose([["", "Optimize automatically"], ...pairNames.map((name, index) => [String(index), name])], String(pref.offPair ?? ""));
-    const fieldsByRule = [["maxRun", "Max work streak", 1, 14], ["rest", "Rest (hours)", 0, 48]].map(([id, name, min, max]) =>
+    const offPair = choose([["", "Optimize automatically"], ...(pref.offPair === 0 ? [["0", "Legacy Sun / Mon (not a calendar-week pair)"]] : []),
+      ...pairNames.flatMap((name, index) => name ? [[String(index), name]] : [])], String(pref.offPair ?? ""));
+    const fieldsByRule = [["maxRun", "Max work streak", 1, 6], ["rest", "Rest (hours)", 11, 48]].map(([id, name, min, max]) =>
       ({ id, name, min, max, control: input("number", pref[id] ?? "", { min, max, step: 1, placeholder: "Default" }) }));
     const teamGroup = current.groups.find(g => g.id === current.people.find(p => p.id === person.value)?.group)?.name || "Unassigned";
     fields.replaceChildren(make("p", "Monthly group: " + teamGroup), make("h3", "Mandatory"),
@@ -776,7 +782,7 @@ function preferencesDialog(initialStaff) {
 function rulesDialog() {
   const rules = current.draft.rules;
   const numeric = (value, min, max) => input("number", value, { min, max, step: 1 });
-  const run = numeric(rules.maxRun, 1, 14), rest = numeric(rules.rest, 0, 48), fair = input("checkbox", "");
+  const run = numeric(Math.min(6, rules.maxRun), 1, 6), rest = numeric(Math.max(11, rules.rest), 11, 48), fair = input("checkbox", "");
   fair.checked = rules.fair;
   const catalogEntry = choose([["", "New shift"], ...current.catalog.map(s => [s.id, s.id])], "");
   const id = input("text", "", { maxlength: 8 }), start = input("time", ""), end = input("time", "");
@@ -802,10 +808,10 @@ function rulesDialog() {
     return check;
   });
   openDialog("Shift rules", [
-    make("p", "Weekly OFF: exactly two consecutive regular OFF days per seven-day cycle."),
+    make("p", "Weekly OFF: exactly two consecutive regular OFF days within each Monday-Sunday week. Pairs can change between weeks."),
     row(label("Max work streak", run), label("Rest (hours)", rest), label("Fair distribution", fair),
       button("Save rules", () => {
-        if (!range(run.value, 1, 14) || !range(rest.value, 0, 48)) { feedback.textContent = "Check rule ranges."; return; }
+        if (!range(run.value, 1, 6) || !range(rest.value, 11, 48)) { feedback.textContent = "Check rule ranges."; return; }
         editDraft(d => { Object.assign(d.rules, { maxRun: +run.value, rest: +rest.value, fair: fair.checked }); });
         feedback.textContent = "Rules saved.";
       })),
@@ -873,7 +879,7 @@ function confirmDialog() {
       () => publishRosterDialog(revision), { class: "primary" }))] : []),
     row(label("I acknowledge the reminder", acknowledgement)),
     ...(issues.warnings.some(issue => issue.type === "boundary")
-      ? [make("p", "Month-boundary data is incomplete. This synthetic snapshot is provisional.", { class: "warning" })] : []),
+      ? [make("p", "Month-boundary data is incomplete. OFF is provisional where adjacent dates are unknown; no adjacent schedule will be written.", { class: "warning" })] : []),
     row(accept),
     ...(issues.warnings.length ? [(() => {
       const warnings = make("details", "", { class: "diagnostic-list" });
@@ -1005,7 +1011,8 @@ function renderReport(report, issues) {
       issues.errors.filter(e => e.type === "lock").length + " lock conflicts"),
     make("p", "PM coverage: " + report.pmPercent.toFixed(1) + "% (" + report.pm + "/" + report.working +
       " working assignments). Preferences matched: " + report.preferenceHits + "/" + report.preferenceTotal + "."),
-    make("p", "Paired OFF: " + report.offCompliant + "/" + report.offWeeks + " complete seven-day windows / " +
+    make("p", "Paired OFF: " + report.offCompliant + "/" + report.offWeeks + " confirmed calendar weeks / " +
+      report.offProvisional + "/" + report.offProvisionalWeeks + " provisional split weeks with possible OFF pairs / " +
       report.excessOff + " excess OFF / " + report.cycleTransitions + " in-cycle shift adjustments."),
     make("p", Object.entries(report.distribution).map(([code, n]) => code + " " + n).join(" / ")),
     reportTable(["Staff", "Group", "Work", "OFF", "AL", "SL", "UL", "Shift totals", "Paired weeks", "Max work streak", "Transitions", "Preferences"],
@@ -1022,7 +1029,8 @@ function renderReport(report, issues) {
 const percent = n => n.toFixed(1) + "%";
 const metricLine = m => percent(m.completion) + " assigned / " + percent(m.coverage) + " minimum coverage / " +
   m.met + "/" + m.needed + " required slots met / " + m.shortfall + " short / " + m.excess + " over caps / " + m.blockers + " blockers";
-const recoveryMetrics = m => metricLine(m) + " / OFF " + m.paired + "/" + m.windows +
+const recoveryMetrics = m => metricLine(m) + " / OFF " + m.paired + "/" + m.windows + " confirmed, " +
+  m.provisional + "/" + m.provisionalWeeks + " provisional" +
   " / Leave " + m.leaveMet + "/" + m.leaveTotal + " / PM " + m.pm + "/" + m.work;
 const coverageChanges = item => (item.changes || [item]).filter(c =>
   c.rule || ["min", "max", "target"].includes(c.field)).map(c => [c.group, c.date, c.shift].join("|"));
@@ -1240,7 +1248,7 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
       [p.name, ...source.dates.map(date => candidate.cells[key(p.id, date)] || "-")]));
     const nodes = [];
     if (metrics) {
-      nodes.push(make("p", metricLine(metrics) + ". Confirmed leave: " + metrics.leaveMet + "/" + metrics.leaveTotal + "."));
+      nodes.push(make("p", metricLine(metrics) + ". Protected leave: " + metrics.leaveMet + "/" + metrics.leaveTotal + "."));
       if (detail.before) nodes.push(make("p", "Before trial: " + metricLine(detail.before) + ". After trial: " + metricLine(metrics) + "."));
       if (detail.approval && review) nodes.push(make("p", "Full-month blockers: " + (review.before ?? "not measured") + " before / " +
         review.after + " after. " + (candidate.status === "provisional" ? review.improved ? "Validated partial improvement; not a full resolution." :

@@ -1,6 +1,6 @@
 import { blankHoldShift, heldBlank, isLocked, key, protectedNonWork, weekday, weekdays } from "./roster-model.js";
 import { coverageRule, eligible } from "./roster-policy.js";
-import { alignment, boundary, demandRule, phasesFor } from "./roster-weekly.js";
+import { alignment, boundary, demandRule, phasesFor, weekOf } from "./roster-weekly.js";
 
 export const objectives = { balanced: "Best Balanced", pm: "PM Priority", demand: "Demand Priority" };
 const hard = 1_000_000;
@@ -9,13 +9,17 @@ const cap = n => Number.isInteger(n) && n >= 0 ? n : Infinity;
 const gap = (n, min, max) => Math.max(0, positive(min) - n) + Math.max(0, n - cap(max));
 
 // A node keeps only scheduling state that can affect future legality.
-const signature = (state, rules) => [state.phases, state.run, state.end, state.cycleShift, state.pairRun,
-  state.changed, rules.restrictRotation ? state.monthShift : ""].join("|");
+const signature = (state, rules) => [state.phases, state.run, state.end, state.cycleShift, Math.min(2, state.pairRun),
+  state.changed, state.carryOff, rules.restrictRotation ? state.monthShift : ""].join("|");
 
-export function staffGraph(context, person, options, constraints, shifts, settings) {
-  const rules = constraints.rulesFor(context, person.id);
+export function staffGraph(context, person, options, constraints, shifts, settings, onFailure = () => {}) {
   const edges = boundary(context, person.id);
-  const initial = constraints.initialState(context, person, edges);
+  const rules = constraints.rulesFor(context, person, edges, options.keepAssigned);
+  if ([...rules.weekMasks.values()].includes(0)) {
+    onFailure(context.dates.find(date => rules.weekMasks.get(weekOf(date)) === 0));
+    return null;
+  }
+  const initial = constraints.initialState(context, person, edges, rules);
   const fixed = context.dates.map(date => {
     const k = key(person.id, date), saved = context.draft.cells[k];
     if (context.leave[k] && saved && saved !== context.leave[k]) return [];
@@ -24,24 +28,14 @@ export function staffGraph(context, person, options, constraints, shifts, settin
     if (isLocked(context, person.id, date) || options.keepAssigned && saved) return [saved];
     return null;
   });
-  for (const [i, row] of fixed.entries()) if (row?.length) {
-    const shift = shifts.find(s => s.id === row[0]);
-    if (shift) initial.phases &= phasesFor(context.dates[i], shift.kind === "off");
-  }
-  let layer = [];
-  for (let phase = 0; phase < 7; phase++) if (initial.phases & (1 << phase)) {
-    const daysOff = context.dates.filter(date => phasesFor(date, true) & (1 << phase)).length;
-    layer.push({ state: { ...initial, phases: 1 << phase }, edges: [],
-      startPenalty: rules.fair ? 12 * (daysOff - context.dates.length * 2 / 7) ** 2 : 0 });
-  }
+  let layer = [{ state: initial, edges: [] }];
   const graph = [layer];
   for (const [day, date] of context.dates.entries()) {
     const nextLayer = [], seen = new Map();
     for (const node of layer) {
-      const off = Boolean(node.state.phases & phasesFor(date, true));
       for (const [code, shift] of shifts.entries()) {
         if (fixed[day] ? !fixed[day].includes(shift.id) :
-          (off ? shift.kind !== "off" : shift.kind !== "work" || settings[day].byShift[code]?.enabled === false)) continue;
+          shift.kind !== "off" && (shift.kind !== "work" || settings[day].byShift[code]?.enabled === false)) continue;
         if (!eligible(rules, shift)) continue;
         const { next, problems } = constraints.advance(node.state, date, shift, rules);
         if (problems.length || day === context.dates.length - 1 && constraints.nextProblems(next, edges, rules).length) continue;
@@ -54,12 +48,12 @@ export function staffGraph(context, person, options, constraints, shifts, settin
         }
         const preference = (rules.preferred && shift.kind === "work" && shift.id !== rules.preferred ? 3 : 0) +
           (shift.kind === "off" && rules.offDays?.length && !rules.offDays.includes(weekdays[weekday(date)]) ? 2 : 0) +
-          (shift.kind === "off" && rules.offPair != null && node.state.phases !== 1 << rules.offPair ? 2 : 0) +
+          (shift.kind === "off" && rules.offPair > 0 && !(phasesFor(date, true) & (1 << rules.offPair)) ? 2 : 0) +
           (shift.kind === "work" && node.state.cycleShift && node.state.cycleShift !== shift.id ? 3 : 0);
         node.edges.push({ target, code, preference });
       }
     }
-    if (!nextLayer.length) return null;
+    if (!nextLayer.length) { onFailure(date); return null; }
     layer = nextLayer;
     graph.push(layer);
   }
@@ -80,8 +74,7 @@ function bestPath(graph, costs) {
       return best;
     });
   }
-  const totals = next.map((cost, i) => cost + graph[0][i].startPenalty);
-  let index = totals.indexOf(Math.min(...totals));
+  let index = 0;
   return paths.map(day => { const edge = day[index]; index = edge.target; return edge.code; });
 }
 
@@ -187,8 +180,8 @@ export function optimizeMonth(context, options, scope, constraints, profiles, pr
       available: members.filter(p => !protectedNonWork(context, key(p.id, date))).length
     }));
     const graphs = people.map(p => {
-      const graph = staffGraph(context, p, options, constraints, shifts, settings);
-      if (!graph) impossible.push({ person: p, group });
+      const graph = staffGraph(context, p, options, constraints, shifts, settings,
+        date => impossible.push({ person: p, group, date }));
       return graph;
     });
     const withoutPath = new Set(people.filter((_, i) => !graphs[i]).map(p => p.id));

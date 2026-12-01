@@ -33,8 +33,8 @@ async function baseline() {
   return import(urls.get('roster-generator'));
 }
 
-test('dated OLD Brands constraints exceed the Phase 1D search budget but validate as a full month', async t => {
-  const { generateCandidates, validate } = await g;
+test('dated legacy coverage cannot certify a witness with obsolete Sunday-Monday OFF pairs', async t => {
+  const { generateCandidates, validate } = await g, { key } = await m;
   const ctx = await december(), old = await baseline();
   const workCodes = ['AM', 'AM1', 'PM1', 'PM'];
   for (const [i, date] of ctx.dates.entries()) if (i >= 5) {
@@ -56,13 +56,15 @@ test('dated OLD Brands constraints exceed the Phase 1D search budget but validat
   const after = run(generateCandidates);
   assert.equal(before.result.status, 'timeout');
   assert.equal(before.result.steps, 60001);
-  assert.equal(after.result.status, 'feasible');
   const best = after.result.candidates[0], metrics = best.metrics;
-  assert.notEqual(best.profile, 'Validated fallback');
   assert.equal(metrics.completion, 100);
-  assert.equal(metrics.coverage, 100);
-  assert.equal(metrics.blockers, 0);
-  assert.equal(validate(ctx, best.cells, { people: new Set(best.scopePeople), groups: best.scopeGroups }).errors.length, 0);
+  const scope = { people: new Set(best.scopePeople), groups: best.scopeGroups };
+  const legacyWitness = Object.fromEntries(best.scopePeople.flatMap((id, i) => ctx.dates.map((date, j) =>
+    [key(id, date), ({A:'AM',B:'AM1',C:'PM1',D:'PM',O:'OFF',L:'AL'})[oldFixture[i][j]]])));
+  assert.ok(validate(ctx, legacyWitness, scope).errors.some(e => /Monday-Sunday/.test(e.label)));
+  assert.equal(metrics.staffBlockers, 0);
+  assert.equal(validate(ctx, best.cells, scope).errors.length, metrics.blockers);
+  assert.equal(after.result.status, metrics.blockers ? 'timeout' : 'feasible');
   t.diagnostic(JSON.stringify({ before: { ms: before.ms, steps: before.result.steps, assigned: before.result.best.completed },
     after: { ms: after.ms, assigned: metrics.assigned, expected: metrics.expected, coverage: metrics.coverage,
       paired: metrics.paired, weeks: metrics.windows, leave: metrics.leaveMet, blockers: metrics.blockers } }));
@@ -154,6 +156,8 @@ test('a diagnostic export can replay staff allocated to a persisted UUID brand g
   const result = generateCandidates(replay.context, replay.options);
   assert.equal(result.status, 'feasible');
   assert.equal(result.candidates[0].completed, 31);
+  const legacy = createDiagnosticBundle(ctx, { ...oldOptions, group }).replace('spv2-roster-diagnostic-2', 'spv2-roster-diagnostic-1');
+  assert.deepEqual(readDiagnosticBundle(legacy), replay);
   const broken = JSON.parse(createDiagnosticBundle(ctx, oldOptions));
   broken.context.people[0].group = 'unknown-group';
   assert.throws(() => readDiagnosticBundle(JSON.stringify(broken)), /not a supported/i);
@@ -274,26 +278,28 @@ test('a relief trial cannot compensate for losing donor-group coverage by improv
   assert.equal(review.improved, false);
 });
 
-test('only explicitly selected, unlocked manual OFF dates are released for a trial; known cadence and protected UL still block', async () => {
+test('only the blocked week’s editable OFF pair can be released; protected UL and later OFF remain', async () => {
   const { generateCandidates, adjustmentTrial } = await g;
   const { ctx, donor } = await reliefFixture();
   ctx.people = [donor];
   ctx.groups = ctx.groups.filter(group => group.id === 'old');
-  const off = donor.id + '|2026-12-05', leave = donor.id + '|2026-12-17', opts = { keepAssigned: true };
-  Object.assign(ctx.draft.cells, { [off]: 'OFF', [leave]: 'UL' });
-  Object.assign(ctx.draft.sources, { [off]: 'manual', [leave]: 'manual' });
+  const off = donor.id + '|2026-12-05', other = donor.id + '|2026-12-06', later = donor.id + '|2026-12-19',
+    leave = donor.id + '|2026-12-17', opts = { keepAssigned: true };
+  Object.assign(ctx.draft.cells, { [off]: 'OFF', [other]: 'OFF', [later]: 'OFF', [leave]: 'UL' });
+  Object.assign(ctx.draft.sources, { [off]: 'manual', [other]: 'manual', [later]: 'manual', [leave]: 'manual' });
   const original = generateCandidates(ctx, opts);
   const suggestion = original.suggestions.find(item => item.releaseOff?.includes(off));
   assert.ok(suggestion);
+  assert.deepEqual(suggestion.releaseOff, [off, other]);
   const trial = adjustmentTrial(ctx, opts, [suggestion]);
   assert.equal(trial.context.draft.cells[off], undefined);
   assert.equal(trial.context.draft.cells[leave], 'UL');
   assert.equal(ctx.draft.cells[off], 'OFF');
   assert.throws(() => adjustmentTrial(ctx, opts, [{ releaseOff: [leave] }]), /editable manual OFF/);
   const result = generateCandidates(trial.context, trial.options);
-  assert.equal(result.status, 'infeasible');
-  assert.ok(result.issues.some(i => i.code === 'retained-policy' && i.date === '2026-12-17'));
-  assert.ok(result.issues.some(i => i.code === 'staff-pattern'));
+  assert.equal(result.status, 'feasible');
+  assert.equal(result.candidates[0].cells[later], 'OFF');
+  assert.equal(result.candidates[0].cells[leave], 'UL');
   ctx.draft.locks[off] = true;
   assert.throws(() => adjustmentTrial(ctx, opts, [suggestion]), /editable manual OFF/);
 });

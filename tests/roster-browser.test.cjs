@@ -368,7 +368,7 @@ test('desktop coordinated coverage trial exposes exact changes, applies only aft
     await page.click('#generate');
     await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
     await dialog.getByRole('heading', { name: 'Recommended Adjustments' }).waitFor();
-    await dialog.getByText(/50 working slots.*42 permitted/).waitFor();
+    await dialog.getByText(/40 working slots.*36 permitted/).waitFor();
     await dialog.getByRole('button', { name: 'Compare Alternatives' }).click();
     await dialog.getByText('Tested recovery alternatives', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: 'Compare Alternatives' }).click();

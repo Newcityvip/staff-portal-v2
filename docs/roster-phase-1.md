@@ -244,10 +244,27 @@ assignments; Phase 1E finds 310 of 310 with 100% minimum coverage, 40/40 paired
 weeks, confirmed leave intact, and zero blockers. The test logs elapsed times.
 This fixture proves a search limitation, not the cause of an unseen draft.
 
+## Approved calendar-week OFF update
+
+The rolling cadence in the earlier phase notes is historical. Each Monday-Sunday
+week now requires one consecutive OFF pair within that week. The pair can move
+between weeks, while work streak, elapsed rest and approved shift continuity
+carry across Sundays and month boundaries. The effective streak limit cannot
+exceed six days, and rest cannot be less than 11 hours. Leave does not count as
+OFF. Locked OFF dates and protected leave remain unchanged.
+
+Published adjacent dates count toward split weeks. Missing future dates are
+checked for a possible legal completion without adding any schedule rows.
+Reports distinguish confirmed weeks from provisional split weeks. Existing draft
+data and preference indices are retained; an old Sun/Mon preference is shown as
+legacy and cannot force a split pair. Old diagnostic bundles can be replayed
+under the current rules; newly exported bundles identify the new format.
+
 ## Phase 1F: Coverage recovery
 
-Preflight compares the exact working-day requirement in every seven-day window
-with the sum of daily capacity bounds. It uses eligible staff, retained cells,
+Preflight compares working-day bounds within each Monday-Sunday week with
+the sum of daily capacity bounds. For a split week it only counts this month's
+days and credits known adjacent-month OFF. It uses eligible staff, retained cells,
 confirmed leave, and the effective maximum of each shift. For example, ten staff
 with two regular OFF days need 50 working slots before leave; six capped slots
 per day only permit 42. This is a proof of a contradiction, not a report of the

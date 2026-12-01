@@ -1,6 +1,6 @@
 import { dateAt, datesFor, dayIndex, key, teams, weekdays } from "./roster-model.js";
 
-const format = "spv2-roster-diagnostic-1";
+const format = "spv2-roster-diagnostic-2";
 const datePattern = /^20\d\d-\d\d-\d\d$/;
 const codePattern = /^[A-Z][A-Z0-9]{0,7}$/;
 const groupPattern = /^[a-zA-Z0-9_-]{1,45}$/;
@@ -61,7 +61,7 @@ export function readDiagnosticBundle(text) {
   if (typeof text !== "string" || text.length > diagnosticMaxBytes) fail();
   const data = JSON.parse(text);
   const context = data?.context, options = data?.options;
-  if (data?.format !== format || !plain(context) || !plain(options) || !teams.includes(context.team) ||
+  if (![format, "spv2-roster-diagnostic-1"].includes(data?.format) || !plain(context) || !plain(options) || !teams.includes(context.team) ||
     typeof context.month !== "string" || !/^20\d\d-(0[1-9]|1[0-2])$/.test(context.month)) fail();
   const dates = datesFor(context.month), dateSet = adjacentDays({ dates });
   const groups = context.groups, people = context.people, draft = context.draft;
@@ -109,5 +109,6 @@ export function readDiagnosticBundle(text) {
     !["pm", "balanced", "custom", "previous"].includes(options.strategy) ||
     !(options.group === "" || groupSet.has(options.group)) || typeof options.keepAssigned !== "boolean" ||
     !(options.people === undefined || list(options.people, 40, id => peopleSet.has(id)))) fail();
-  return { context: { ...context, dates }, options: chooseFields(options, ["strategy", "group", "people", "keepAssigned"]) };
+  return { context: { ...context, dates, draft: { ...draft, rules: { ...draft.rules, offPolicy: "paired" } } },
+    options: chooseFields(options, ["strategy", "group", "people", "keepAssigned"]) };
 }

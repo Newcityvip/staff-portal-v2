@@ -1,5 +1,5 @@
-import { coverage, heldBlank, key, optionalLimit, totals, weekday, weekdays } from "./roster-model.js";
-import { alignment, demandRule, offCapacity, phaseIndices, phasesFor } from "./roster-weekly.js";
+import { coverage, dateAt, dayIndex, heldBlank, key, optionalLimit, totals, weekday, weekdays } from "./roster-model.js";
+import { alignment, allPairs, boundary, calendarWeeks, demandRule, monday, offCapacity, phasesFor } from "./roster-weekly.js";
 
 export const priorities = ["Low", "Normal", "High", "Highest"];
 export const defaultCoverage = { min: 0, target: 0, max: null, priority: 1, enabled: true };
@@ -50,6 +50,7 @@ export function coverageReport(context, cells) {
     });
   });
   const distribution = Object.fromEntries(context.catalog.map(s => [s.id, 0]));
+  const calendar = calendarWeeks(context.dates);
   let assigned = 0, preferenceHits = 0, preferenceTotal = 0;
   const staff = context.people.map(person => {
     const rules = staffRules(context, person.id);
@@ -58,11 +59,10 @@ export function coverageReport(context, cells) {
     let preferred = 0, opportunities = 0;
     let transitions = 0, cycleTransitions = 0, cycleShift = "", offRun = 0;
     let last = "", maxStreak = 0, run = 0, compliant = 0, weeks = 0, excess = 0, weekendOff = 0;
-    let phaseMask = 127;
+    let provisional = 0, provisionalWeeks = 0;
     const mix = {};
     values.forEach((value, i) => {
       const date = context.dates[i], type = kind.get(value);
-      if (type) phaseMask &= phasesFor(date, type === "off");
       if (type === "work") {
         if (last && last !== value) transitions++;
         if (cycleShift && cycleShift !== value) cycleTransitions++;
@@ -87,22 +87,36 @@ export function coverageReport(context, cells) {
         if (context.catalog.some(s => s.id === value && s.kind === "off")) preferred++;
       }
     });
-    for (let i = 0; i + 6 < values.length; i += 7) {
-      const chunk = values.slice(i, i + 7);
-      const off = chunk.filter(value => kind.get(value) === "off").length;
-      const fits = chunk.reduce((mask, value, j) => kind.has(value) ? mask & phasesFor(context.dates[i + j], kind.get(value) === "off") : 0, 127);
-      weeks++;
-      if (fits) compliant++;
+    const edges = boundary(context, person.id);
+    const adjacent = new Map([...edges.previous, ...edges.next].filter(row => row.shift).map(row => [row.date, row.shift.kind]));
+    for (const [week, dates] of calendar) {
+      const first = dayIndex(monday(week)), inMonth = new Set(dates);
+      let mask = allPairs, off = 0, unknownAdjacent = false, missing = false;
+      for (let i = 0; i < 7; i++) {
+        const date = dateAt(first + i), inside = inMonth.has(date);
+        const type = inside ? kind.get(cells[key(person.id, date)]) : adjacent.get(date);
+        if (type) mask &= phasesFor(date, type === "off");
+        else if (inside) missing = true;
+        else unknownAdjacent = true;
+        if (type === "off") off++;
+      }
       excess += Math.max(0, off - 2);
-    }
-    if (rules.offPair != null && phaseMask && values.every(value => kind.has(value))) {
-      opportunities++;
-      if (phaseIndices(phaseMask).includes(rules.offPair)) preferred++;
+      if (unknownAdjacent) {
+        provisionalWeeks++;
+        if (!missing && mask) provisional++;
+      } else {
+        weeks++;
+        if (!missing && mask) compliant++;
+        if (rules.offPair > 0 && !missing && mask) {
+          opportunities++;
+          if (mask & (1 << rules.offPair)) preferred++;
+        }
+      }
     }
     preferenceHits += preferred;
     preferenceTotal += opportunities;
     return { id: person.id, name: person.name, group: person.group, ...totals(context.catalog, values), preferred, opportunities,
-      mix, transitions, cycleTransitions, maxStreak, compliant, weeks, excess, weekendOff };
+      mix, transitions, cycleTransitions, maxStreak, compliant, weeks, provisional, provisionalWeeks, excess, weekendOff };
   });
   const working = shifts.reduce((sum, shift) => sum + distribution[shift.id], 0);
   return { daily, distribution, staff, assigned, working, missing: context.people.length * context.dates.length - assigned,
@@ -110,6 +124,8 @@ export function coverageReport(context, cells) {
     pm: distribution.PM || 0, pmPercent: working ? (distribution.PM || 0) / working * 100 : 0,
     preferenceHits, preferenceTotal, offCompliant: staff.reduce((sum, p) => sum + p.compliant, 0),
     offWeeks: staff.reduce((sum, p) => sum + p.weeks, 0), excessOff: staff.reduce((sum, p) => sum + p.excess, 0),
+    offProvisional: staff.reduce((sum, p) => sum + p.provisional, 0),
+    offProvisionalWeeks: staff.reduce((sum, p) => sum + p.provisionalWeeks, 0),
     transitions: staff.reduce((sum, p) => sum + p.transitions, 0),
     cycleTransitions: staff.reduce((sum, p) => sum + p.cycleTransitions, 0),
     alignment: daily.reduce((sum, d) => sum + d.alignment, 0),

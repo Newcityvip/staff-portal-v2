@@ -255,14 +255,15 @@ function renderGrid(report) {
   }
   for (const [id, name] of groupPairs(current)) {
     if (!preview && group && group !== id) continue;
-    const shiftOrder = ["AM", "AM1", "PM1", "PM", "GY"];
+    const preferredOrder = ["AM", "AM1", "PM1", "PM"];
+    const shiftOrder = [...preferredOrder, ...current.catalog.filter(s => s.kind === "work" && !preferredOrder.includes(s.id)).map(s => s.id)];
     const rank = person => {
       const counts = shiftOrder.map(code => current.dates.filter(date => current.draft.cells[key(person.id, date)] === code).length);
       return Math.max(...counts) ? counts.indexOf(Math.max(...counts)) : shiftOrder.length;
     };
     const people = current.people.filter(person => person.group === id);
-    // Keep editing rows stable; organize the final review by primary shift.
-    if (preview) people.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+    // Selection uses staff/date keys in both views.
+    people.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
     const body = table.createTBody(), heading = body.insertRow();
     heading.append(make("th", name + " / " + people.length, { class: "group-label", scope: "rowgroup" }));
     heading.append(make("td", "", { class: "group-band", colspan: current.dates.length + 1 }));
@@ -354,12 +355,12 @@ function render() {
   if (showReport) renderReport(report, issues);
   $("preview").disabled = false;
   $("preview").title = "Review the current draft; confirmation remains subject to validation";
-  $("confirm").disabled = Boolean(issues.errors.length);
-  $("confirm").title = issues.errors.length ? "Resolve blocking validation issues before confirmation" : "";
+  $("confirm").disabled = false;
+  $("confirm").title = issues.errors.length ? "Review blocking validation issues before publishing" : "";
   $("confirmation-blockers").hidden = preview || !issues.errors.length;
   const confirmationStatus = $("confirmation-status");
   confirmationStatus.hidden = !preview && !issues.errors.length;
-  confirmationStatus.textContent = issues.errors.length ? "Confirmation blocked: " + issues.errors.length + " validation issues." :
+  confirmationStatus.textContent = issues.errors.length ? "Publishing blocked: " + issues.errors.length + " validation issues." :
     issues.warnings.length ? issues.warnings.length + " warnings to review. No blocking issues." : "No blocking issues.";
   const blanks = issues.errors.filter(item => item.type === "missing").length;
   $("validation-title").textContent = "Monthly validation / " + (issues.errors.length - blanks) + " blocking / " +
@@ -404,6 +405,7 @@ function validationSummary({ errors, warnings }, groupRepeated = true) {
 }
 
 function focusIssue(issue) {
+  if (preview) { preview = false; selected.clear(); anchor = ""; render(); }
   const value = issue.cell || issue.coverage.join("|");
   const selector = "[" + (issue.cell ? "data-key" : "data-coverage") + '="' + CSS.escape(value) + '"]';
   let target = $("matrix").querySelector(selector);
@@ -866,11 +868,13 @@ function rulesDialog() {
 function confirmDialog() {
   const issues = validate(current);
   if (issues.errors.length) {
-    const reasons = make("ul", "", { class: "diagnostic-list" });
-    reasons.append(...issues.errors.map(issue => make("li", issue.label)));
-    openDialog("Confirmation blocked", [
-      make("p", "Resolve these mandatory issues before confirming or publishing."),
-      reasons
+    const reasons = validationSummary({ errors: issues.errors, warnings: [] }, false);
+    for (const section of reasons.querySelectorAll("details")) section.open = true;
+    openDialog("Review confirmation", [
+      make("p", "Publishing is blocked until these mandatory issues are resolved."),
+      reasons,
+      ...(issues.warnings.length ? [make("h3", "Non-blocking warnings"), validationSummary({ errors: [], warnings: issues.warnings }, false)] : []),
+      row(button("Back to editor", () => { $("dialog").close(); preview = false; render(); }))
     ]);
     return;
   }
@@ -986,7 +990,7 @@ async function publishRosterDialog(revision) {
     const changes = make("details");
     changes.append(make("summary", "Show changed rows"), reportTable(["Staff ID", "Date", "Before", "After"],
       result.changes.map(({ before, after }) => [after.staff_id, after.schedule_date, before?.code || "-", after.shift_code])));
-    status.after(make("p", "Manually verify Future_Leave_Requests for this roster before publishing."),
+    status.after(make("p", "Please check the Future_Leave_Requests tab in the Staff Schedule & Leave Management spreadsheet and ensure all approved leave requests for the selected month are included in the roster."),
       row(label("I verified the leave requests", acknowledgement), confirm), row(check, recovery), receipt, guidance,
       ...(publishLive ? [make("p", "Operation ID: " + result.id, { class: "muted" })] : []), changes);
   } catch {

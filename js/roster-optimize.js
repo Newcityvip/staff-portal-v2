@@ -15,6 +15,14 @@ const signature = (state, rules) => [state.phases, state.run, state.end, state.c
 export function staffGraph(context, person, options, constraints, shifts, settings, onFailure = () => {}) {
   const edges = boundary(context, person.id);
   const rules = constraints.rulesFor(context, person, edges, options.keepAssigned);
+  // A historical split-week conflict must remain visible in validation, but
+  // must not discard an otherwise schedulable month. Never change history.
+  const firstWeek = weekOf(context.dates[0]);
+  if (rules.weekMasks.get(firstWeek) === 0 && edges.previous.some(row => row.shift && weekOf(row.date) === firstWeek)) {
+    const historical = edges.previous.filter(row => row.shift && weekOf(row.date) === firstWeek);
+    const mask = historical.reduce((m, row) => m & phasesFor(row.date, row.shift.kind === "off"), 126);
+    if (!mask) { rules.historicalConflictWeek = firstWeek; rules.weekMasks.set(firstWeek, 126); }
+  }
   if ([...rules.weekMasks.values()].includes(0)) {
     onFailure(context.dates.find(date => rules.weekMasks.get(weekOf(date)) === 0));
     return null;
@@ -25,7 +33,7 @@ export function staffGraph(context, person, options, constraints, shifts, settin
     if (context.leave[k] && saved && saved !== context.leave[k]) return [];
     if (context.leave[k]) return [context.leave[k]];
     if (heldBlank(context, k)) return [blankHoldShift.id];
-    if (isLocked(context, person.id, date) || options.keepAssigned && saved) return [saved];
+    if (isLocked(context, person.id, date) || context.draft.sources?.[k] === "manual" && saved || options.keepAssigned && saved) return [saved];
     return null;
   });
   let layer = [{ state: initial, edges: [] }];

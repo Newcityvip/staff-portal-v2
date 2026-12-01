@@ -1234,7 +1234,7 @@ function provisionalCells(candidate) {
     for (const date of current.dates) {
       const k = key(person.id, date), code = candidate.cells[k];
       if (current.leave[k]) { cells[k] = current.leave[k]; continue; }
-      if (isLocked(current, person.id, date) || !code) continue;
+      if (isLocked(current, person.id, date) || current.draft.sources?.[k] === "manual" || !code) continue;
       const shift = current.catalog.find(s => s.id === code);
       if (!shift || !eligible(staffRules(current, person.id), shift)) continue;
       if (shift.kind === "work" && !coverageRule(current, coverageGroup(current, person, date, candidate.cells), date, code).enabled) continue;
@@ -1277,7 +1277,7 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
     const result = candidates[Number(pick.value)];
     const review = recoveryValidation(current, detail.baseline, source, result);
     const partial = result.status !== "feasible";
-    if (detail.readOnly || !review.safe || partial && (!detail.approval || !review.improved)) return;
+    if (detail.readOnly || !review.safe || partial && (!detail.approval || !(review.improved || trial && review.nonWorsening))) return;
     if (!guard()) { $("dialog").close(); notify("Draft changed. Generate candidates again."); return; }
     showReport = true;
     history.change(model => {
@@ -1349,10 +1349,10 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
   const renderPreview = () => {
     const candidate = candidates[Number(pick.value)];
     const review = !detail.readOnly || detail.recovery ? recoveryValidation(current, detail.baseline, source, candidate) : null;
-    apply.textContent = candidate.status !== "feasible" ? "Apply Partial Improvement" : trial?.dateRelief ? "Approve Candidate and Relief" :
+    apply.textContent = candidate.status !== "feasible" ? (review?.improved ? "Apply Partial Improvement" : "Apply Tested Changes to Draft") : trial?.dateRelief ? "Approve Candidate and Relief" :
       detail.approval ? "Apply Changes & Regenerate" :
       trial ? "Apply tested changes and candidate" : "Apply candidate";
-    apply.hidden = detail.readOnly || !review?.safe || candidate.status !== "feasible" && (!detail.approval || !review.improved);
+    apply.hidden = detail.readOnly || !review?.safe || candidate.status !== "feasible" && (!detail.approval || !(review.improved || trial && review.nonWorsening));
     openProvisional.hidden = !detail.recovery || Boolean(trial) || candidate.status !== "provisional";
     dateRelief.hidden = Boolean(trial?.dateRelief || detail.readOnly && !detail.recovery ||
       candidate.scopePeople.length !== source.people.length ||
@@ -1368,7 +1368,7 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
       if (detail.before) nodes.push(make("p", "Before trial: " + metricLine(detail.before) + ". After trial: " + metricLine(metrics) + "."));
       if (detail.approval && review) nodes.push(make("p", "Full-month blockers: " + (review.before ?? "not measured") + " before / " +
         review.after + " after. " + (candidate.status === "provisional" ? review.improved ? "Validated partial improvement; not a full resolution." :
-          "This trial did not qualify as a safe partial improvement." : review.after ? "This scope is valid; other monthly conflicts remain." :
+          review.nonWorsening ? "No mandatory metric worsened. You may apply the tested settings and continue editing." : "This trial did not qualify as a safe partial improvement." : review.after ? "This scope is valid; other monthly conflicts remain." :
           "Full resolution.")));
       if (detail.approval && review?.beforeMetrics) nodes.push(make("p", "Full month before: " + metricLine(review.beforeMetrics) +
         ". Full month after: " + metricLine(review.afterMetrics) + "."));

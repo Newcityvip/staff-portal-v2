@@ -425,6 +425,47 @@ test('mobile selects multiple recommendations and can convert selected strict ca
   } finally { await context.close(); }
 });
 
+test('Smart Adjustments previews month-only relief and added caps together before applying or undoing', async () => {
+  const { context, page, external, errors } = await open(1190);
+  try {
+    const donorName = await page.evaluate(async () => {
+      const m = await import('./js/roster-model.js'), model = m.seed();
+      const ctx = m.contextFor(model, 'Affiliate', '2026-12');
+      const [donor, second] = ctx.people.filter(p => p.group === 'old'), recipient = ctx.people.find(p => p.group === 'new');
+      const ids = [donor.id, second.id, recipient.id];
+      model.people = model.people.filter(person => ids.includes(person.id));
+      model.leave = {};
+      const historic = m.draftFor(model, 'Affiliate', '2026-11');
+      const draft = m.draftFor(model, 'Affiliate', '2026-12');
+      for (const [person, pair] of [[donor, 4], [second, 2], [recipient, 6]]) {
+        draft.preferences[person.id] = { fixed: 'AM1' };
+        for (let i = 1; i <= 7; i++) {
+          const date = m.dateAt(m.dayIndex(ctx.dates[0]) - i);
+          historic.cells[m.key(person.id, date)] = (m.weekday(date) - pair + 7) % 7 < 2 ? 'OFF' : 'AM1';
+        }
+      }
+      draft.coverage['new|*|AM1'] = { min: 1, target: 1, max: 1 };
+      m.save(localStorage, model, 'Affiliate', '2026-12');
+      return donor.name;
+    });
+    await page.reload();
+    const dialog = page.locator('#dialog'), original = await page.locator('#summary').textContent();
+    await page.click('#generate');
+    await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByLabel('Month-only relief: ' + donorName, { exact: true }).selectOption('new');
+    await dialog.getByRole('button', { name: 'Test Selected Recommendations' }).click();
+    await dialog.getByRole('button', { name: 'Test Combined Plan with Targeted Caps' }).click();
+    await dialog.getByText(/Full month after:.*31\/31 required slots.*0 blockers/).waitFor();
+    assert.equal(await page.locator('#summary').textContent(), original);
+    await dialog.getByRole('button', { name: 'Apply Changes & Regenerate' }).click();
+    await dialog.getByRole('heading', { name: 'Staff allocation applied' }).waitFor();
+    await dialog.getByRole('button', { name: 'Undo Applied Changes' }).click();
+    assert.equal(await page.locator('#summary').textContent(), original);
+    assert.deepEqual(external, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test('desktop diagnostic export and isolated replay retain settings without overwriting browser storage', async () => {
   const { context, page, external, errors } = await open(1360);
   try {

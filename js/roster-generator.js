@@ -139,17 +139,29 @@ export function recoveryValidation(context, baseline, trial, candidate) {
     return true;
   }));
   const scoped = validate(trial, candidate.cells, { people: scope, groups: candidate.scopeGroups });
-  const safe = protectedCells && scoped.errors.every(coverageIssue);
-  if (!baseline || !safe) return { safe, before: count(previous), after: count(next), improved: false };
+  const existing = e => previous?.errors.some(old => old.type === e.type && old.cell === e.cell && old.label === e.label);
+  const safe = protectedCells && scoped.errors.every(e => coverageIssue(e) || existing(e));
+  if (!baseline) return { safe, before: count(previous), after: count(next), improved: false };
   const people = context.people.map(p => p.id), groups = [...context.groups.map(g => g.id), "unassigned"];
   const a = candidateMetrics(context, baseline.cells, people, groups, previous);
   const b = candidateMetrics(trial, candidate.cells, people, groups, next);
-  const noNewBlockers = next.errors.every(e => coverageIssue(e) ||
-    previous.errors.some(old => old.type === e.type && old.cell === e.cell && old.label === e.label));
+  const trialGroups = new Map(trial.people.map(p => [p.id, p.group]));
+  const donors = new Set(context.people.filter(p => p.group !== "unassigned" && trialGroups.get(p.id) !== p.group).map(p => p.group));
+  const afterDays = new Map(b.report.daily.map(day => [day.group + "|" + day.date, day]));
+  const overflow = (count, max) => Math.max(0, count - (max ?? Infinity));
+  const donorSafe = a.report.daily.filter(day => donors.has(day.group)).every(day => {
+    const after = afterDays.get(day.group + "|" + day.date);
+    return after && after.working >= Math.min(day.working, day.demand.minWork) &&
+      overflow(after.off, after.demand.maxOff) <= overflow(day.off, day.demand.maxOff) &&
+      day.shifts.every((s, i) => after.shifts[i].count >= Math.min(s.count, s.min) &&
+        overflow(after.shifts[i].count, after.shifts[i].max) <= overflow(s.count, s.max));
+  });
+  const noNewBlockers = next.errors.every(e => coverageIssue(e) || existing(e));
   const improved = noNewBlockers && b.blockers <= a.blockers && b.shortfall <= a.shortfall && b.excess <= a.excess &&
     b.assigned >= a.assigned && b.leaveMet >= a.leaveMet && b.paired >= a.paired &&
     (b.blockers < a.blockers || b.shortfall < a.shortfall || b.excess < a.excess);
-  return { safe, before: a.blockers, after: b.blockers, improved };
+  return { safe: safe && donorSafe, donorSafe, before: a.blockers, after: b.blockers,
+    beforeMetrics: stats(a), afterMetrics: stats(b), improved: safe && donorSafe && improved };
 }
 function coverageMatching(slots, limits) {
   const matched = [];
@@ -325,9 +337,14 @@ export function diagnose(context, options = {}) {
           mask && !(mask & phasesFor(date, false)) ? [] :
           shifts.filter((s, i) => settings[i].enabled && eligible(staffRules(context, p.id), s)).map(s => s.id);
         const mandatoryOff = entry.retained ? entry.saved === "OFF" : mask && !(mask & phasesFor(date, false));
-        return { codes, mandatoryOff, retained: entry.retained, replaceable: entry.retained && !entry.outside && !entry.locked && !entry.leave };
+        return { codes, mandatoryOff, name: p.name, retained: entry.retained,
+          unavailable: mandatoryOff ? "required OFF" : entry.leave || catalog.get(entry.saved)?.kind === "leave" ? "protected leave" :
+            entry.retained ? "retained assignment or outside generation scope" : "no eligible working shift",
+          replaceable: entry.retained && !entry.outside && !entry.locked && !entry.leave };
       });
       const available = slots.filter(slot => slot.codes.some(code => shifts.some(s => s.id === code))).length;
+      const unavailable = slots.filter(slot => !slot.codes.some(code => shifts.some(s => s.id === code)))
+        .map(slot => slot.name + " (" + slot.unavailable + ")");
       const min = settings.reduce((sum, entry) => sum + entry.min, 0);
       const off = slots.filter(s => s.mandatoryOff).length;
       const ref = { group, date, setting: "demand", coverage: [group, date, "OFF"] };
@@ -357,7 +374,8 @@ export function diagnose(context, options = {}) {
       if (paired && rule.maxOff !== null && off > rule.maxOff) add("off-cap", "Required OFF assignments exceed the daily OFF cap", ref,
         rule.maxOff, off + " required OFF", "Review retained assignments or explicitly edit the daily OFF cap.");
       if (min > available || paired && rule.minWork > available) add("staffing", "Working minimum exceeds available staff",
-        min >= rule.minWork ? { ...ref, setting: "coverage", coverage: [group, date, shifts[0]?.id || ""] } : ref,
+        { ...(min >= rule.minWork ? { ...ref, setting: "coverage", coverage: [group, date, shifts[0]?.id || ""] } : ref),
+          affectedStaff: unavailable },
         Math.max(min, rulesMinimum(paired, rule)), available, "Review eligibility, fixed cells, leave and brand allocation before changing minimums.");
       const requirements = shifts.map((s, i) => ({ id: s.id, min: settings[i].min }));
       if (min && min <= available && settings.every(validCoverage) &&
@@ -381,7 +399,9 @@ export function diagnose(context, options = {}) {
             s.min + " / " + s.target + " / " + (s.max ?? "unlimited"), "Minimum <= target <= maximum", "Review the effective coverage override.");
           if (s.enabled && Number.isInteger(s.max) && s.max >= s.min && s.target > s.max) propose("target", s.max, "Bring the optional target within the configured cap; minimum unchanged.");
         } else if (s.min > possible) add("eligible-coverage", "Too few eligible staff for the shift minimum", shiftRef, s.min, possible,
-          "Review shift eligibility, fixed assignments or brand allocation.");
+          people.length === 1 && off ?
+            people[0].name + " is required OFF. Test a month-only eligible relief transfer without reducing coverage in its original group." :
+            "Review shift eligibility, fixed assignments or brand allocation.");
         else if (s.target > possible) {
           add("target", "Optional target exceeds eligible staff", shiftRef, s.target, possible, "Review optional target or eligibility.", "Preference");
           propose("target", possible, "Align the target with the number of eligible staff. Minimum unchanged; coverage is not guaranteed.");
@@ -424,12 +444,27 @@ export function adjustmentTrial(context, options, suggestions) {
   const allocations = suggestions.flatMap(item => item.moves || []);
   const people = new Map(trial.people.map(person => [person.id, person]));
   if (allocations.length && (options.group || options.people || new Set(allocations.map(move => move.person)).size !== allocations.length ||
-    allocations.some(move => people.get(move.person)?.group !== "unassigned" || trial.conflicts?.includes(move.person) ||
-      !trial.groups.some(group => group.id === move.group)))) throw new Error("Invalid allocation trial.");
+    allocations.some(move => {
+      const person = people.get(move.person);
+      return !person || person.team !== trial.team || person.group !== (move.from ?? "unassigned") || person.group === move.group ||
+        trial.conflicts?.includes(move.person) || !trial.groups.some(group => group.id === move.group && group.team === trial.team) ||
+        !trial.catalog.some(shift => shift.kind === "work" && eligible(staffRules(trial, person.id), shift) &&
+          trial.dates.some(date => coverageRule(trial, move.group, date, shift.id).enabled && !protectedNonWork(trial, key(person.id, date))));
+    }))) throw new Error("Invalid allocation trial.");
   for (const move of allocations) people.get(move.person).group = move.group;
   delete next.witness;
-  if (suggestions.length === 1 && suggestions[0].witness) next.witness = suggestions[0].witness;
-  for (const item of suggestions.filter(item => !item.moves).flatMap(item => item.changes || [item])) {
+  const witnesses = suggestions.filter(item => item.witness);
+  if (witnesses.length === 1) next.witness = witnesses[0].witness;
+  const releases = suggestions.flatMap(item => item.releaseOff || []);
+  for (const cell of releases) {
+    const [id, date] = cell.split("|");
+    if (!people.has(id) || options.group && people.get(id).group !== options.group || options.people && !options.people.includes(id) ||
+      !trial.dates.includes(date) || trial.draft.cells[cell] !== "OFF" ||
+      trial.draft.sources?.[cell] !== "manual" || isLocked(trial, id, date)) throw new Error("Only editable manual OFF dates can be tested.");
+    delete trial.draft.cells[cell];
+    delete trial.draft.sources[cell];
+  }
+  for (const item of suggestions.filter(item => !item.moves && !item.releaseOff).flatMap(item => item.changes || [item])) {
     if (item.id === "refill") next.keepAssigned = false;
     else if (item.field === "offPair" || item.field === "preferred") {
       trial.draft.preferences[item.person] = { ...trial.draft.preferences[item.person], [item.field]: item.value };
@@ -444,6 +479,25 @@ export function adjustmentTrial(context, options, suggestions) {
     }
   }
   return { context: trial, options: next, allocations };
+}
+
+export function reliefTargets(context, candidate, person, options = {}) {
+  const prefs = staffRules(context, person.id), catalog = lookup(context.catalog);
+  let phases = 127;
+  if (pairedPolicy(context)) {
+    phases = boundaryPhases(boundary(context, person.id));
+    for (const date of context.dates) {
+      const cell = key(person.id, date), saved = context.draft.cells[cell];
+      const shift = catalog.get(context.leave[cell] || ((isLocked(context, person.id, date) || options.keepAssigned) ? saved : ""));
+      if (shift) phases &= phasesFor(date, shift.kind === "off");
+    }
+  }
+  return context.groups.filter(group => group.id !== person.group && candidate.metrics.shortages.some(row => {
+    if (row.group !== group.id || !(phases & phasesFor(row.date, false)) ||
+      protectedNonWork(context, key(person.id, row.date))) return false;
+    const shifts = row.shift === "Working staff" ? context.catalog.filter(s => s.kind === "work") : [catalog.get(row.shift)];
+    return shifts.some(shift => shift && eligible(prefs, shift) && coverageRule(context, group.id, row.date, shift.id).enabled);
+  }));
 }
 
 export function candidateMetrics(context, cells, scopePeople, scopeGroups, checked = validate(context, cells, {
@@ -648,6 +702,20 @@ function generateMonthly(context, options, progress, check = diagnose(context, o
     result.suggestions.push({ ...item, impact: impact(best, candidate) });
   }
   result.suggestions.unshift(...coveragePackages(context, best, issues, run));
+  if (options.keepAssigned) {
+    const blockers = new Set(issues.filter(i => i.code === "retained-policy" && i.reason.startsWith("Exactly"))
+      .map(i => i.cell?.split("|")[0]));
+    for (const id of [...blockers].slice(0, 3)) {
+      const person = context.people.find(p => p.id === id);
+      const releaseOff = context.dates.map(date => key(id, date)).filter(cell => context.draft.cells[cell] === "OFF" &&
+        context.draft.sources?.[cell] === "manual" && !isLocked(context, id, cell.split("|")[1]));
+      if (!releaseOff.length) continue;
+      const item = { id: "release-off|" + id, title: person.name + ": replan editable OFF dates", releaseOff,
+        effect: "Tests only the listed manual OFF cells. Approved leave, locks and mandatory OFF cadence remain enforced." };
+      const candidate = run(item);
+      if (candidate) result.suggestions.push({ ...item, impact: impact(best, candidate) });
+    }
+  }
   result.suggestions.push(...preferenceOptions(context, best, options, run));
   return result;
 }

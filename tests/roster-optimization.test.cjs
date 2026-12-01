@@ -218,3 +218,82 @@ test('a graphless worker still counts toward caps on preserved dates', async () 
     assert.equal(candidate.metrics.excess, 0);
   }
 });
+
+async function reliefFixture() {
+  const { dateAt, dayIndex, key, weekday } = await m;
+  const ctx = await december();
+  const donor = ctx.people.find(p => p.group === 'old'), second = ctx.people.find(p => p !== donor && p.group === 'old');
+  const recipient = ctx.people.find(p => p.group === 'new');
+  ctx.people = [donor, second, recipient];
+  ctx.leave = ctx.next = {};
+  for (const [person, firstOff] of [[donor, 4], [second, 2], [recipient, 6]]) {
+    ctx.draft.preferences[person.id] = { fixed: 'AM1' };
+    for (let i = 1; i <= 7; i++) {
+      const date = dateAt(dayIndex(ctx.dates[0]) - i);
+      ctx.previous[key(person.id, date)] = (weekday(date) - firstOff + 7) % 7 < 2 ? 'OFF' : 'AM1';
+    }
+  }
+  ctx.draft.coverage['new|*|AM1'] = { min: 1, target: 1, max: 1 };
+  return { ctx, donor };
+}
+
+test('month-only relief and the resulting dated cap increases can be tested together without altering the draft', async () => {
+  const { generateCandidates, adjustmentTrial, recoveryValidation, reliefTargets, validate } = await g;
+  const { ctx, donor } = await reliefFixture(), opts = { strategy: 'pm', keepAssigned: true };
+  const saved = structuredClone(ctx), baseline = generateCandidates(ctx, opts).candidates[0];
+  assert.ok(reliefTargets(ctx, baseline, donor).some(group => group.id === 'new'));
+  const move = { moves: [{ person: donor.id, from: 'old', group: 'new' }] };
+  const moved = adjustmentTrial(ctx, opts, [move]);
+  const partial = generateCandidates(moved.context, moved.options);
+  assert.equal(partial.status, 'infeasible');
+  const caps = partial.suggestions.find(item => item.id === 'optimize-caps');
+  assert.ok(caps?.changes.length);
+  const combined = adjustmentTrial(ctx, opts, [move, caps]);
+  const verified = generateCandidates(combined.context, combined.options);
+  assert.equal(verified.status, 'feasible');
+  const accepted = recoveryValidation(ctx, baseline, combined.context, verified.candidates[0]);
+  assert.equal(accepted.safe, true);
+  assert.equal(accepted.donorSafe, true);
+  assert.equal(accepted.beforeMetrics.needed, accepted.afterMetrics.needed);
+  assert.equal(accepted.afterMetrics.blockers, 0);
+  assert.equal(validate(combined.context, verified.candidates[0].cells).errors.length, 0);
+  assert.deepEqual(ctx, saved);
+});
+
+test('a relief trial cannot compensate for losing donor-group coverage by improving the receiving group', async () => {
+  const { generateCandidates, adjustmentTrial, recoveryValidation } = await g;
+  const { ctx, donor } = await reliefFixture(), opts = { strategy: 'pm', keepAssigned: true };
+  ctx.draft.coverage['old|*|AM1'] = { min: 1, target: 1, max: null };
+  ctx.draft.coverage['new|*|AM1'].max = null;
+  const baseline = generateCandidates(ctx, opts).candidates[0];
+  const trial = adjustmentTrial(ctx, opts, [{ moves: [{ person: donor.id, from: 'old', group: 'new' }] }]);
+  const candidate = generateCandidates(trial.context, trial.options).candidates[0];
+  const review = recoveryValidation(ctx, baseline, trial.context, candidate);
+  assert.equal(review.donorSafe, false);
+  assert.equal(review.safe, false);
+  assert.equal(review.improved, false);
+});
+
+test('only explicitly selected, unlocked manual OFF dates are released for a trial; known cadence and protected UL still block', async () => {
+  const { generateCandidates, adjustmentTrial } = await g;
+  const { ctx, donor } = await reliefFixture();
+  ctx.people = [donor];
+  ctx.groups = ctx.groups.filter(group => group.id === 'old');
+  const off = donor.id + '|2026-12-05', leave = donor.id + '|2026-12-17', opts = { keepAssigned: true };
+  Object.assign(ctx.draft.cells, { [off]: 'OFF', [leave]: 'UL' });
+  Object.assign(ctx.draft.sources, { [off]: 'manual', [leave]: 'manual' });
+  const original = generateCandidates(ctx, opts);
+  const suggestion = original.suggestions.find(item => item.releaseOff?.includes(off));
+  assert.ok(suggestion);
+  const trial = adjustmentTrial(ctx, opts, [suggestion]);
+  assert.equal(trial.context.draft.cells[off], undefined);
+  assert.equal(trial.context.draft.cells[leave], 'UL');
+  assert.equal(ctx.draft.cells[off], 'OFF');
+  assert.throws(() => adjustmentTrial(ctx, opts, [{ releaseOff: [leave] }]), /editable manual OFF/);
+  const result = generateCandidates(trial.context, trial.options);
+  assert.equal(result.status, 'infeasible');
+  assert.ok(result.issues.some(i => i.code === 'retained-policy' && i.date === '2026-12-17'));
+  assert.ok(result.issues.some(i => i.code === 'staff-pattern'));
+  ctx.draft.locks[off] = true;
+  assert.throws(() => adjustmentTrial(ctx, opts, [suggestion]), /editable manual OFF/);
+});

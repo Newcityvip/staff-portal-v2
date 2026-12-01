@@ -1,10 +1,10 @@
 import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAssignments, contextFor,
-  createHistory, datesFor, draftFor, groupOf, importedLeave, isManualLock, key, overrideApprovedLeave, previousPattern,
+  createHistory, datesFor, draftFor, groupOf, importedLeave, isLocked, isManualLock, key, overrideApprovedLeave, previousPattern,
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
 import { adjustmentTrial, candidateMetrics, recoveryValidation, reliefTargets, staffingPreflight, validate } from "./roster-generator.js";
 import { recommendRelief, reliefTrial } from "./roster-relief.js";
 import { downloadRoster } from "./roster-export.js";
-import { asCoverage, coverageKey, coverageReport, priorities, validCoverage, validRelief } from "./roster-policy.js";
+import { asCoverage, coverageGroup, coverageRule, eligible, staffRules, coverageKey, coverageReport, priorities, validCoverage, validRelief } from "./roster-policy.js";
 import { boundary, calendarWeeks, defaultDemand, demandKey, offRange, pairNames, validDemand, weekMasks, workloads } from "./roster-weekly.js";
 import { createDiagnosticBundle, diagnosticMaxBytes, readDiagnosticBundle } from "./roster-diagnostic-bundle.js";
 
@@ -1224,6 +1224,37 @@ function editDateRelief() {
   ]);
 }
 
+// A provisional draft is editable, not a confirmed schedule. Never import replay data
+// or trial settings through this path; retain protected cells and other staff rows.
+function provisionalCells(candidate) {
+  const cells = { ...current.draft.cells };
+  const scope = new Set(candidate.scopePeople || []);
+  for (const person of current.people) {
+    if (!scope.has(person.id)) continue;
+    for (const date of current.dates) {
+      const k = key(person.id, date), code = candidate.cells[k];
+      if (current.leave[k]) { cells[k] = current.leave[k]; continue; }
+      if (isLocked(current, person.id, date) || !code) continue;
+      const shift = current.catalog.find(s => s.id === code);
+      if (!shift || !eligible(staffRules(current, person.id), shift)) continue;
+      if (shift.kind === "work" && !coverageRule(current, coverageGroup(current, person, date, candidate.cells), date, code).enabled) continue;
+      cells[k] = code;
+    }
+  }
+  return cells;
+}
+function applyProvisional(candidate, guard) {
+  if (!guard()) return notify("Draft changed. Generate candidates again.");
+  const cells = provisionalCells(candidate);
+  $("dialog").close();
+  showReport = true;
+  editDraft(d => assignmentsFromGeneration(d, cells));
+  lastRecovery = history.current;
+  $("undo-recovery").hidden = false;
+  $("results").open = true;
+  notify("Roster applied to draft. Review remaining conflicts and edit the calendar before final confirmation.");
+}
+
 function reviewCandidates(candidates, guard, trial, detail = {}) {
   const source = trial?.context || current;
   const pick = choose(candidates.map((c, i) => [String(i), c.profile || "Candidate " + (i + 1)]), "0");
@@ -1282,14 +1313,8 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
   }, { class: "primary" });
   const openProvisional = button("Open Provisional in Editor", () => {
     const candidate = candidates[Number(pick.value)];
-    if (!detail.recovery || !guard() || candidate.status !== "provisional" ||
-      !recoveryValidation(current, null, current, candidate).safe) return;
-    $("dialog").close();
-    showReport = true;
-    editDraft(d => assignmentsFromGeneration(d, candidate.cells));
-    lastRecovery = history.current;
-    $("undo-recovery").hidden = false;
-    notify("Provisional roster opened for editing. Coverage conflicts remain; final confirmation is blocked until validation passes.");
+    if (!detail.recovery || trial || candidate.status !== "provisional") return;
+    applyProvisional(candidate, guard);
   });
   const dateRelief = button("Test Date-Specific Relief", () => {
     const result = candidates[Number(pick.value)];
@@ -1328,7 +1353,7 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
       detail.approval ? "Apply Changes & Regenerate" :
       trial ? "Apply tested changes and candidate" : "Apply candidate";
     apply.hidden = detail.readOnly || !review?.safe || candidate.status !== "feasible" && (!detail.approval || !review.improved);
-    openProvisional.hidden = !detail.recovery || candidate.status !== "provisional" || !review?.safe;
+    openProvisional.hidden = !detail.recovery || Boolean(trial) || candidate.status !== "provisional";
     dateRelief.hidden = Boolean(trial?.dateRelief || detail.readOnly && !detail.recovery ||
       candidate.scopePeople.length !== source.people.length ||
       source.groups.some(g => !candidate.scopeGroups.includes(g.id)) ||
@@ -1372,11 +1397,13 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
     detail.back ? button(detail.approval ? "Discard changes" : "Back to diagnostics", detail.back) :
       button("Discard candidates", () => { $("dialog").close(); notify("Draft unchanged."); }));
   openDialog(detail.readOnly ? "Best Available Monthly Roster" : "Review generated candidates", [
-    ...(detail.readOnly ? [make("p", "Read-only preview. Provisional plans cannot be applied as final, confirmed or published. " + (detail.feasibility || ""))] :
+    ...(detail.readOnly ? [make("p", (detail.recovery && !trial ? "Apply to the editable draft, then resolve remaining conflicts. " : "Read-only preview. ") + "Provisional plans cannot be applied as final, confirmed or published. " + (detail.feasibility || ""))] :
       trial ? [make("p", candidates.some(c => c.status === "feasible") ?
         "The trial produced a valid candidate for this scope. Review before applying the changes to the local draft." :
         "Review tested changes before approval. Applying updates the local draft only.")] : []),
-    ...(detail.recovery ? [make("p", recoveryMetrics(candidates[0].metrics) + "."), ...recommendationPanel(detail.recovery, guard)] : []),
+    ...(detail.recovery ? [make("p", recoveryMetrics(candidates[0].metrics) + "."),
+      ...(!trial ? [row(button("Apply Roster to Draft", () => applyProvisional(candidates[Number(pick.value)], guard), { class: "primary" }))] : []),
+      (() => { const details = make("details"); details.append(make("summary", "Review Suggestions"), ...recommendationPanel(detail.recovery, guard)); return details; })()] : []),
     ...(detail.approval && detail.before ? [make("p", "Before trial: " + recoveryMetrics(detail.before) +
       ". After trial: " + recoveryMetrics(candidates[0].metrics) + "."), actions,
       ...(detail.extend ? [button("Test Combined Plan with Targeted Caps", detail.extend)] : []),
@@ -1496,6 +1523,8 @@ function recoveryDialog(result, options, guard, trial = null, before = null) {
     ...(result.candidates?.length && staffingPreflight(current, options).empty.length ? [
       make("p", "Review monthly candidates to test staff allocation or open the provisional roster for editing.")
     ] : []),
+    ...(!trial && (result.candidates?.length || result.best) ? [row(button("Apply Roster to Draft", () =>
+      applyProvisional(result.candidates?.[0] || result.best, guard), { class: "primary" }))] : []),
     controls,
     ...(selectedItems.length ? [make("h3", "Smart Adjustments"), make("p", "Select changes to test together before approving them."),
       list, row(apply)] : []),

@@ -36,6 +36,65 @@ const applyGenerated = async page => {
   await page.getByRole('button', { name: 'Apply candidate' }).click();
 };
 
+test('candidate relief requires explicit approval and preserves the original group in the browser', async () => {
+  const { context, page, external, errors } = await open(1390);
+  try {
+    const { seed, contextFor, key, weekday, storageKey } = await import('../js/roster-model.js');
+    const model = seed(), day = '2026-12-01', old = 'SYN-001', next = 'SYN-011', third = 'SYN-012';
+    model.people = model.people.filter(p => [old, next, third].includes(p.id));
+    model.groups.push({ id: 'pkr', name: 'PKR', team: 'Affiliate' });
+    model.memberships.find(m => m.id === third).group = 'pkr';
+    const scope = contextFor(model, 'Affiliate', '2026-12');
+    for (const person of scope.people) for (const date of scope.dates) {
+      scope.draft.cells[key(person.id, date)] = [0, 6].includes(weekday(date)) ? 'OFF' : person.id === next ? 'AM1' : 'AM';
+    }
+    scope.draft.demand['new|' + day] = { minWork: 1 };
+    scope.draft.coverage['pkr|' + day + '|AM1'] = { min: 1, target: 1, max: 1 };
+    scope.draft.coverage['pkr|' + day + '|AM'] = { enabled: false };
+    await page.evaluate(({ storageKey, model }) => localStorage.setItem(storageKey,
+      JSON.stringify({ schema: 3, model, team: 'Affiliate', month: '2026-12' })), { storageKey, model });
+    await page.reload();
+    await page.locator('#empty-only').check();
+    await page.click('#generate');
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByRole('button', { name: 'Test Date-Specific Relief' }).click();
+    await dialog.getByLabel('NEW Brands', { exact: true }).check();
+    await dialog.getByRole('button', { name: 'Find Relief' }).click();
+    await dialog.getByText(/No eligible date-specific moves/).waitFor();
+    await dialog.getByRole('button', { name: 'Back to candidates' }).click();
+    await dialog.getByRole('button', { name: 'Test Date-Specific Relief' }).click();
+    await dialog.getByRole('button', { name: 'Find Relief' }).click();
+    await dialog.getByRole('heading', { name: 'Review date-specific relief' }).waitFor();
+    await dialog.getByRole('row', { name: /Avery Vale.*2026-12-01.*OLD Brands.*NEW Brands.*AM/ }).waitFor();
+    await dialog.getByRole('row', { name: /Kit Birch.*2026-12-01.*NEW Brands.*PKR.*AM1/ }).waitFor();
+    assert.equal(await cell(page, old, day).getAttribute('data-relief'), '');
+    await dialog.getByRole('button', { name: 'Review Combined Candidate' }).click();
+    assert.equal(await cell(page, old, day).getAttribute('data-relief'), '');
+    await dialog.getByRole('button', { name: 'Approve Candidate and Relief' }).click();
+    await dialog.getByRole('heading', { name: 'Date-specific relief applied' }).waitFor();
+    await dialog.getByRole('button', { name: 'Continue Editing' }).click();
+    const donor = cell(page, old, day), recipient = cell(page, next, day);
+    assert.equal(await donor.getAttribute('data-relief'), 'new');
+    assert.equal(await recipient.getAttribute('data-relief'), 'pkr');
+    assert.equal(await donor.locator('xpath=ancestor::tbody').getByText(/OLD Brands \/ 1/).count(), 1);
+    assert.match(await page.locator('#validation-title').textContent(), /0 blocking/);
+    await page.click('#undo');
+    assert.equal(await donor.getAttribute('data-relief'), '');
+    assert.match(await page.locator('#validation-title').textContent(), /1 blocking/);
+    await page.click('#redo');
+    assert.equal(await donor.getAttribute('data-relief'), 'new');
+    await donor.click();
+    await page.selectOption('#assignment', 'OFF');
+    await page.click('#apply');
+    assert.equal(await donor.textContent(), 'AM');
+    assert.equal(await donor.getAttribute('data-relief'), 'new');
+    await page.getByText(/Review or remove date-specific relief before editing/).waitFor();
+    assert.deepEqual(external, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test('desktop editing, bulk selection, copy/paste, undo/redo, locks and draft restore', async () => {
   const { context, page, external, errors } = await open(1390);
   try {
@@ -368,7 +427,7 @@ test('desktop coordinated coverage trial exposes exact changes, applies only aft
     await page.click('#generate');
     await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
     await dialog.getByRole('heading', { name: 'Recommended Adjustments' }).waitFor();
-    await dialog.getByText(/50 working slots.*42 permitted/).waitFor();
+    await dialog.getByText(/40 working slots.*36 permitted/).waitFor();
     await dialog.getByRole('button', { name: 'Compare Alternatives' }).click();
     await dialog.getByText('Tested recovery alternatives', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: 'Compare Alternatives' }).click();
@@ -420,6 +479,47 @@ test('mobile selects multiple recommendations and can convert selected strict ca
     assert.equal(await dialog.getByLabel('PM minimum', { exact: true }).inputValue(), '0');
     await dialog.getByRole('button', { name: 'Save coverage' }).click();
     await dialog.getByText('Coverage saved.', { exact: true }).waitFor();
+    assert.deepEqual(external, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('Smart Adjustments previews month-only relief and added caps together before applying or undoing', async () => {
+  const { context, page, external, errors } = await open(1190);
+  try {
+    const donorName = await page.evaluate(async () => {
+      const m = await import('./js/roster-model.js'), model = m.seed();
+      const ctx = m.contextFor(model, 'Affiliate', '2026-12');
+      const [donor, second] = ctx.people.filter(p => p.group === 'old'), recipient = ctx.people.find(p => p.group === 'new');
+      const ids = [donor.id, second.id, recipient.id];
+      model.people = model.people.filter(person => ids.includes(person.id));
+      model.leave = {};
+      const historic = m.draftFor(model, 'Affiliate', '2026-11');
+      const draft = m.draftFor(model, 'Affiliate', '2026-12');
+      for (const [person, pair] of [[donor, 4], [second, 2], [recipient, 6]]) {
+        draft.preferences[person.id] = { fixed: 'AM1' };
+        for (let i = 1; i <= 7; i++) {
+          const date = m.dateAt(m.dayIndex(ctx.dates[0]) - i);
+          historic.cells[m.key(person.id, date)] = (m.weekday(date) - pair + 7) % 7 < 2 ? 'OFF' : 'AM1';
+        }
+      }
+      draft.coverage['new|*|AM1'] = { min: 1, target: 1, max: 1 };
+      m.save(localStorage, model, 'Affiliate', '2026-12');
+      return donor.name;
+    });
+    await page.reload();
+    const dialog = page.locator('#dialog'), original = await page.locator('#summary').textContent();
+    await page.click('#generate');
+    await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByLabel('Month-only relief: ' + donorName, { exact: true }).selectOption('new');
+    await dialog.getByRole('button', { name: 'Test Selected Recommendations' }).click();
+    await dialog.getByRole('button', { name: 'Test Combined Plan with Targeted Caps' }).click();
+    await dialog.getByText(/Full month after:.*31\/31 required slots.*0 blockers/).waitFor();
+    assert.equal(await page.locator('#summary').textContent(), original);
+    await dialog.getByRole('button', { name: 'Apply Changes & Regenerate' }).click();
+    await dialog.getByRole('heading', { name: 'Staff allocation applied' }).waitFor();
+    await dialog.getByRole('button', { name: 'Undo Applied Changes' }).click();
+    assert.equal(await page.locator('#summary').textContent(), original);
     assert.deepEqual(external, []);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

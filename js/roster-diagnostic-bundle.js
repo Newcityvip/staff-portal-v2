@@ -1,6 +1,6 @@
 import { dateAt, datesFor, dayIndex, key, teams, weekdays } from "./roster-model.js";
 
-const format = "spv2-roster-diagnostic-1";
+const format = "spv2-roster-diagnostic-3";
 const datePattern = /^20\d\d-\d\d-\d\d$/;
 const codePattern = /^[A-Z][A-Z0-9]{0,7}$/;
 const groupPattern = /^[a-zA-Z0-9_-]{1,45}$/;
@@ -35,6 +35,7 @@ export function createDiagnosticBundle(context, options = {}) {
     previous: cells(context.previous), next: cells(context.next), leave: cells(context.leave), transitions: context.transitions,
     conflicts: (context.conflicts || []).map(id => aliases.get(id)).filter(Boolean),
     draft: { cells: cells(draft.cells), locks: cells(draft.locks), sources: cells(draft.sources),
+      relief: cells(filtered(draft.relief, ["from", "to", "shift"])),
       leaveOverrides: cells(filtered(draft.leaveOverrides, ["original", "replacement"])),
       staffLocks: Object.fromEntries([...aliases].filter(([id]) => draft.staffLocks[id]).map(([, alias]) => [alias, true])),
       coverage: filtered(draft.coverage, coverageFields), demand: filtered(draft.demand, demandFields), rules: chooseFields(draft.rules, ruleFields),
@@ -61,7 +62,7 @@ export function readDiagnosticBundle(text) {
   if (typeof text !== "string" || text.length > diagnosticMaxBytes) fail();
   const data = JSON.parse(text);
   const context = data?.context, options = data?.options;
-  if (data?.format !== format || !plain(context) || !plain(options) || !teams.includes(context.team) ||
+  if (![format, "spv2-roster-diagnostic-2", "spv2-roster-diagnostic-1"].includes(data?.format) || !plain(context) || !plain(options) || !teams.includes(context.team) ||
     typeof context.month !== "string" || !/^20\d\d-(0[1-9]|1[0-2])$/.test(context.month)) fail();
   const dates = datesFor(context.month), dateSet = adjacentDays({ dates });
   const groups = context.groups, people = context.people, draft = context.draft;
@@ -69,7 +70,7 @@ export function readDiagnosticBundle(text) {
     groupPattern.test(g.id) && !["unassigned", "__proto__", "constructor", "prototype"].includes(g.id) && g.team === context.team) ||
     !unique(groups, "id")) fail();
   const groupSet = new Set([...groups.map(g => g.id), "unassigned"]);
-  if (!list(people, 40, p => byFields(p, ["id", "name", "team", "group"]) &&
+  if (!list(people, 40, p => byFields(p, ["id", "name", "team", "group"], v => typeof v === "string" && v.length <= 45) &&
     /^Staff-\d{2}$/.test(p.id) && p.name === p.id && p.team === context.team && groupSet.has(p.group)) || !unique(people, "id")) fail();
   const peopleSet = new Set(people.map(p => p.id));
   const catalog = value => list(value, 16, s => byFields(s, shiftFields) && codePattern.test(s.id) &&
@@ -90,6 +91,10 @@ export function readDiagnosticBundle(text) {
     !table(context.leave, (k, v) => cellKey(k, false) && context.catalog.some(s => s.kind === "leave" && s.id === v)) ||
     !table(draft.cells, (k, v) => cellKey(k, true) && (token(v) || list(v, 5, token))) ||
     !table(draft.locks, (k, v) => cellKey(k, true) && typeof v === "boolean") ||
+    !(draft.relief === undefined || table(draft.relief, (k, v) => cellKey(k, true) &&
+      byFields(v, ["from", "to", "shift"], value => typeof value === "string") &&
+      [v.from, v.to].every(id => typeof id === "string" && groupPattern.test(id) &&
+        !["unassigned", "__proto__", "constructor", "prototype"].includes(id)) && v.from !== v.to && token(v.shift) && v.shift)) ||
     !(draft.sources === undefined || table(draft.sources, (k, v) =>
       cellKey(k, true) && ["manual", "generated"].includes(v))) ||
     !(draft.leaveOverrides === undefined || table(draft.leaveOverrides, (k, v) =>
@@ -109,5 +114,6 @@ export function readDiagnosticBundle(text) {
     !["pm", "balanced", "custom", "previous"].includes(options.strategy) ||
     !(options.group === "" || groupSet.has(options.group)) || typeof options.keepAssigned !== "boolean" ||
     !(options.people === undefined || list(options.people, 40, id => peopleSet.has(id)))) fail();
-  return { context: { ...context, dates }, options: chooseFields(options, ["strategy", "group", "people", "keepAssigned"]) };
+  return { context: { ...context, dates, draft: { relief: {}, ...draft, rules: { ...draft.rules, offPolicy: "paired" } } },
+    options: chooseFields(options, ["strategy", "group", "people", "keepAssigned"]) };
 }

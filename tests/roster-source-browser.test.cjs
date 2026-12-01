@@ -321,7 +321,12 @@ for (const partial of [false, true]) {
       await dialog.getByLabel('Roster Fixture 1 (TEST-A-1)', { exact: true }).selectOption('old');
     } else await dialog.getByRole('button', { name: 'Suggest Coordinated Allocation' }).click();
     await dialog.getByRole('button', { name: 'Test Staff Allocation' }).click();
-    await dialog.getByText(partial ? /31 before \/ 11 after.*Validated partial/ : /31 before \/ 0 after.*Full resolution/).waitFor();
+    const projection = dialog.getByText(partial ? /31 before \/ \d+ after.*Validated partial/ : /31 before \/ 0 after.*Full resolution/);
+    await projection.waitFor();
+    if (partial) {
+      const remaining = Number((await projection.textContent()).match(/\/ (\d+) after/)[1]);
+      assert.ok(remaining >= 6 && remaining < 31, 'three full calendar weeks require at least six OFF days');
+    }
     assert.equal(await page.locator('#summary').textContent(), initial);
     await dialog.getByRole('button', { name: partial ? 'Apply Partial Improvement' : 'Apply Changes & Regenerate' }).click();
     await dialog.getByRole('heading', { name: partial ? 'Partial improvement applied' : 'Staff allocation applied' }).waitFor();

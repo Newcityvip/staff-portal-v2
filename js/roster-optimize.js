@@ -1,6 +1,6 @@
 import { blankHoldShift, heldBlank, isLocked, key, protectedNonWork, weekday, weekdays } from "./roster-model.js";
-import { coverageRule, eligible } from "./roster-policy.js";
-import { alignment, boundary, demandRule, phasesFor } from "./roster-weekly.js";
+import { coverageGroup, coverageRule, eligible } from "./roster-policy.js";
+import { alignment, boundary, demandRule, phasesFor, weekOf } from "./roster-weekly.js";
 
 export const objectives = { balanced: "Best Balanced", pm: "PM Priority", demand: "Demand Priority" };
 const hard = 1_000_000;
@@ -9,13 +9,17 @@ const cap = n => Number.isInteger(n) && n >= 0 ? n : Infinity;
 const gap = (n, min, max) => Math.max(0, positive(min) - n) + Math.max(0, n - cap(max));
 
 // A node keeps only scheduling state that can affect future legality.
-const signature = (state, rules) => [state.phases, state.run, state.end, state.cycleShift, state.pairRun,
-  state.changed, rules.restrictRotation ? state.monthShift : ""].join("|");
+const signature = (state, rules) => [state.phases, state.run, state.end, state.cycleShift, Math.min(2, state.pairRun),
+  state.changed, state.carryOff, rules.restrictRotation ? state.monthShift : ""].join("|");
 
-export function staffGraph(context, person, options, constraints, shifts, settings) {
-  const rules = constraints.rulesFor(context, person.id);
+export function staffGraph(context, person, options, constraints, shifts, settings, onFailure = () => {}) {
   const edges = boundary(context, person.id);
-  const initial = constraints.initialState(context, person, edges);
+  const rules = constraints.rulesFor(context, person, edges, options.keepAssigned);
+  if ([...rules.weekMasks.values()].includes(0)) {
+    onFailure(context.dates.find(date => rules.weekMasks.get(weekOf(date)) === 0));
+    return null;
+  }
+  const initial = constraints.initialState(context, person, edges, rules);
   const fixed = context.dates.map(date => {
     const k = key(person.id, date), saved = context.draft.cells[k];
     if (context.leave[k] && saved && saved !== context.leave[k]) return [];
@@ -24,24 +28,14 @@ export function staffGraph(context, person, options, constraints, shifts, settin
     if (isLocked(context, person.id, date) || options.keepAssigned && saved) return [saved];
     return null;
   });
-  for (const [i, row] of fixed.entries()) if (row?.length) {
-    const shift = shifts.find(s => s.id === row[0]);
-    if (shift) initial.phases &= phasesFor(context.dates[i], shift.kind === "off");
-  }
-  let layer = [];
-  for (let phase = 0; phase < 7; phase++) if (initial.phases & (1 << phase)) {
-    const daysOff = context.dates.filter(date => phasesFor(date, true) & (1 << phase)).length;
-    layer.push({ state: { ...initial, phases: 1 << phase }, edges: [],
-      startPenalty: rules.fair ? 12 * (daysOff - context.dates.length * 2 / 7) ** 2 : 0 });
-  }
+  let layer = [{ state: initial, edges: [] }];
   const graph = [layer];
   for (const [day, date] of context.dates.entries()) {
     const nextLayer = [], seen = new Map();
     for (const node of layer) {
-      const off = Boolean(node.state.phases & phasesFor(date, true));
       for (const [code, shift] of shifts.entries()) {
         if (fixed[day] ? !fixed[day].includes(shift.id) :
-          (off ? shift.kind !== "off" : shift.kind !== "work" || settings[day].byShift[code]?.enabled === false)) continue;
+          shift.kind !== "off" && (shift.kind !== "work" || settings[day].byShift[code]?.enabled === false)) continue;
         if (!eligible(rules, shift)) continue;
         const { next, problems } = constraints.advance(node.state, date, shift, rules);
         if (problems.length || day === context.dates.length - 1 && constraints.nextProblems(next, edges, rules).length) continue;
@@ -54,12 +48,12 @@ export function staffGraph(context, person, options, constraints, shifts, settin
         }
         const preference = (rules.preferred && shift.kind === "work" && shift.id !== rules.preferred ? 3 : 0) +
           (shift.kind === "off" && rules.offDays?.length && !rules.offDays.includes(weekdays[weekday(date)]) ? 2 : 0) +
-          (shift.kind === "off" && rules.offPair != null && node.state.phases !== 1 << rules.offPair ? 2 : 0) +
+          (shift.kind === "off" && rules.offPair > 0 && !(phasesFor(date, true) & (1 << rules.offPair)) ? 2 : 0) +
           (shift.kind === "work" && node.state.cycleShift && node.state.cycleShift !== shift.id ? 3 : 0);
         node.edges.push({ target, code, preference });
       }
     }
-    if (!nextLayer.length) return null;
+    if (!nextLayer.length) { onFailure(date); return null; }
     layer = nextLayer;
     graph.push(layer);
   }
@@ -80,8 +74,7 @@ function bestPath(graph, costs) {
       return best;
     });
   }
-  const totals = next.map((cost, i) => cost + graph[0][i].startPenalty);
-  let index = totals.indexOf(Math.min(...totals));
+  let index = 0;
   return paths.map(day => { const edge = day[index]; index = edge.target; return edge.code; });
 }
 
@@ -102,9 +95,9 @@ function groupCost(plan, day, shift, profile) {
     (profile === "pm" ? code.id === "PM" ? -22 : 0 : 2 * n + 1);
 }
 
-function count(plan, path, sign) {
+function count(plan, path, sign, credit) {
   path.forEach((code, day) => {
-    if (code < 0) return;
+    if (code < 0 || credit && !credit[day]) return;
     plan.counts[day][code] += sign;
     if (plan.shifts[code].kind === "work") plan.working[day] += sign;
     if (plan.shifts[code].kind === "off") plan.off[day] += sign;
@@ -118,14 +111,15 @@ function hardGaps(plan) {
 }
 
 function optimizeGroup(context, group, profile, passCount, salt) {
-  const { shifts, settings, people, graphs, fixedPaths } = group;
+  const { shifts, settings, people, graphs, fixedPaths, credits } = group;
+  const update = (index, path, sign) => count(plan, path, sign, credits[index]);
   const plan = { shifts, settings, counts: settings.map(() => shifts.map(() => 0)),
     working: settings.map(() => 0), off: settings.map(() => 0) };
   const paths = [];
   const assign = index => {
-    const costs = settings.map((_, day) => shifts.map((__, shift) => groupCost(plan, day, shift, profile)));
+    const costs = settings.map((_, day) => shifts.map((__, shift) => credits[index][day] ? groupCost(plan, day, shift, profile) : 0));
     const next = bestPath(graphs[index], costs);
-    count(plan, next, 1);
+    update(index, next, 1);
     return next;
   };
   for (const path of fixedPaths) count(plan, path, 1);
@@ -135,7 +129,7 @@ function optimizeGroup(context, group, profile, passCount, salt) {
       const index = (salt + pass + (pass % 2 ? people.length - 1 - j : j)) % people.length;
       if (!graphs[index]) continue;
       const before = paths[index];
-      if (before) count(plan, before, -1);
+      if (before) update(index, before, -1);
       const next = assign(index);
       paths[index] = next;
       changed ||= !before || before.some((code, day) => next[day] !== code);
@@ -143,23 +137,30 @@ function optimizeGroup(context, group, profile, passCount, salt) {
     if (!changed) break;
   }
   // Release two patterns at once so a local minimum need not trap both people in place.
-  let gaps = hardGaps(plan), attempts = 0;
+  let gaps = hardGaps(plan);
   const order = people.map((_, i) => (i + salt) % people.length).filter(i => paths[i]);
-  for (const [j, first] of order.entries()) {
-    for (const second of order.slice(j + 1)) {
-      if (!gaps || attempts++ >= 20) break;
-      const a = paths[first], b = paths[second];
-      count(plan, a, -1); count(plan, b, -1);
-      const nextB = assign(second), nextA = assign(first);
-      const nextGaps = hardGaps(plan);
-      if (nextGaps < gaps) {
-        paths[first] = nextA; paths[second] = nextB; gaps = nextGaps;
-      } else {
-        count(plan, nextA, -1); count(plan, nextB, -1);
-        count(plan, a, 1); count(plan, b, 1);
+  const pairs = order.flatMap((first, i) => order.slice(i + 1).map((second, j) => [first, second, 2 * i + j + 1]));
+  // Interleave the first member rather than spending the repair budget on one person.
+  pairs.sort((a, b) => a[2] - b[2]);
+  for (const [first, second] of pairs.slice(0, 48)) {
+    if (!gaps) break;
+    const a = paths[first], b = paths[second];
+    update(first, a, -1); update(second, b, -1);
+    let best = gaps, replacement;
+    for (const [x, y] of [[first, second], [second, first]]) {
+      const nextX = assign(x), nextY = assign(y);
+      const score = hardGaps(plan);
+      if (score < best) {
+        best = score;
+        replacement = x === first ? [nextX, nextY] : [nextY, nextX];
       }
+      update(x, nextX, -1); update(y, nextY, -1);
     }
-    if (!gaps || attempts >= 20) break;
+    if (replacement) {
+      [paths[first], paths[second]] = replacement;
+      gaps = best;
+    }
+    update(first, paths[first], 1); update(second, paths[second], 1);
   }
   const cells = {};
   for (const [i, person] of people.entries()) paths[i]?.forEach((code, day) => {
@@ -171,22 +172,27 @@ function optimizeGroup(context, group, profile, passCount, salt) {
 export function optimizeMonth(context, options, scope, constraints, profiles, progress) {
   const { selected, groups } = scope;
   const shifts = [...context.catalog, blankHoldShift], groupPlans = [], impossible = [];
+  const hasRelief = Object.keys(context.draft.relief || {}).length > 0;
   for (const group of groups) {
     const members = context.people.filter(p => p.group === group);
     if (!members.length) continue;
+    const credit = (person, date) => coverageGroup(context, person, date) === group;
     const people = members.filter(p => selected.has(p.id));
+    const pool = hasRelief ? context.people : members;
     const settings = context.dates.map(date => ({
       demand: demandRule(context, group, date), byShift: shifts.map(s => s.kind === "work" ? coverageRule(context, group, date, s.id) : null),
-      available: members.filter(p => !protectedNonWork(context, key(p.id, date))).length
+      available: pool.filter(p => credit(p, date) && !protectedNonWork(context, key(p.id, date))).length
     }));
     const graphs = people.map(p => {
-      const graph = staffGraph(context, p, options, constraints, shifts, settings);
-      if (!graph) impossible.push({ person: p, group });
+      const graph = staffGraph(context, p, options, constraints, shifts, settings,
+        date => impossible.push({ person: p, group, date }));
       return graph;
     });
-    const fixedPaths = members.filter(p => !selected.has(p.id)).map(p => context.dates.map(date =>
-      shifts.findIndex(s => s.id === context.draft.cells[key(p.id, date)])));
-    groupPlans.push({ shifts, settings, people, graphs, fixedPaths });
+    const withoutPath = new Set(people.filter((_, i) => !graphs[i]).map(p => p.id));
+    const fixedPaths = pool.filter(p => p.group !== group || !selected.has(p.id) || withoutPath.has(p.id))
+      .map(p => context.dates.map(date => credit(p, date) ? shifts.findIndex(s => s.id === context.draft.cells[key(p.id, date)]) : -1))
+      .filter(path => path.some(code => code >= 0));
+    groupPlans.push({ shifts, settings, people, graphs, fixedPaths, credits: people.map(p => context.dates.map(date => credit(p, date))) });
   }
   const passes = options.trial ? 5 : 7;
   const candidates = profiles.map((profile, variant) => {
@@ -208,8 +214,8 @@ export function optimizeMonth(context, options, scope, constraints, profiles, pr
           if (shifts[code].kind === "off") metrics.off[day]++;
         });
         for (const path of plan.fixedPaths) add(path, false);
-        for (const person of plan.people) add(context.dates.map(date =>
-          shifts.findIndex(s => s.id === assignments[key(person.id, date)])), true);
+        for (const [i, person] of plan.people.entries()) add(context.dates.map((date, day) =>
+          plan.credits[i][day] ? shifts.findIndex(s => s.id === assignments[key(person.id, date)]) : -1), true);
         return sum;
       };
       Object.assign(cells, cost(first) <= cost(second) ? first : second);

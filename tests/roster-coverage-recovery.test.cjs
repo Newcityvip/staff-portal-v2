@@ -19,12 +19,12 @@ async function capped() {
   return ctx;
 }
 
-test('preflight proves 50 required versus 42 capped slots before leave; other windows account for approved leave', async () => {
+test('preflight uses calendar weeks, credits partial outside days and accounts for approved leave', async () => {
   const { diagnose } = await g;
   const ctx = await capped();
   const issues = diagnose(ctx, options).issues.filter(i => i.code === 'weekly-work-capacity');
-  assert.match(issues.find(i => i.date === '2026-12-01').current, /^50 working slots/);
-  assert.match(issues.find(i => i.date === '2026-12-01').available, /^42 permitted/);
+  assert.match(issues.find(i => i.date === '2026-12-01').current, /^40 working slots/);
+  assert.match(issues.find(i => i.date === '2026-12-01').available, /^36 permitted/);
   assert.match(issues.find(i => i.date === '2026-12-07').current, /^49 working slots .*1 leave/);
   assert.ok(issues.every(i => i.certainty === 'Confirmed' && i.group === 'old'));
   const { coverageRule } = await p;
@@ -48,7 +48,8 @@ test('coordinated exact-date cap raises and flexible targets are tested and pres
     assert.equal(item.impact.after.met, 155);
     assert.equal(item.impact.after.excess, 0);
     assert.equal(item.impact.after.blockers, 0);
-    assert.equal(item.impact.after.paired, 40);
+    assert.equal(item.impact.after.paired, 30);
+    assert.equal(item.impact.after.provisional, 20);
     assert.equal(item.impact.after.leaveMet, 1);
     if (id === 'optimize-caps') {
       assert.ok(item.changes.some(c => c.shift === 'PM'));

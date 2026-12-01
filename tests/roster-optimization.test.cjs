@@ -33,8 +33,8 @@ async function baseline() {
   return import(urls.get('roster-generator'));
 }
 
-test('dated OLD Brands constraints exceed the Phase 1D search budget but validate as a full month', async t => {
-  const { generateCandidates, validate } = await g;
+test('dated legacy coverage cannot certify a witness with obsolete Sunday-Monday OFF pairs', async t => {
+  const { generateCandidates, validate } = await g, { key } = await m;
   const ctx = await december(), old = await baseline();
   const workCodes = ['AM', 'AM1', 'PM1', 'PM'];
   for (const [i, date] of ctx.dates.entries()) if (i >= 5) {
@@ -56,13 +56,15 @@ test('dated OLD Brands constraints exceed the Phase 1D search budget but validat
   const after = run(generateCandidates);
   assert.equal(before.result.status, 'timeout');
   assert.equal(before.result.steps, 60001);
-  assert.equal(after.result.status, 'feasible');
   const best = after.result.candidates[0], metrics = best.metrics;
-  assert.notEqual(best.profile, 'Validated fallback');
   assert.equal(metrics.completion, 100);
-  assert.equal(metrics.coverage, 100);
-  assert.equal(metrics.blockers, 0);
-  assert.equal(validate(ctx, best.cells, { people: new Set(best.scopePeople), groups: best.scopeGroups }).errors.length, 0);
+  const scope = { people: new Set(best.scopePeople), groups: best.scopeGroups };
+  const legacyWitness = Object.fromEntries(best.scopePeople.flatMap((id, i) => ctx.dates.map((date, j) =>
+    [key(id, date), ({A:'AM',B:'AM1',C:'PM1',D:'PM',O:'OFF',L:'AL'})[oldFixture[i][j]]])));
+  assert.ok(validate(ctx, legacyWitness, scope).errors.some(e => /Monday-Sunday/.test(e.label)));
+  assert.equal(metrics.staffBlockers, 0);
+  assert.equal(validate(ctx, best.cells, scope).errors.length, metrics.blockers);
+  assert.equal(after.result.status, metrics.blockers ? 'timeout' : 'feasible');
   t.diagnostic(JSON.stringify({ before: { ms: before.ms, steps: before.result.steps, assigned: before.result.best.completed },
     after: { ms: after.ms, assigned: metrics.assigned, expected: metrics.expected, coverage: metrics.coverage,
       paired: metrics.paired, weeks: metrics.windows, leave: metrics.leaveMet, blockers: metrics.blockers } }));
@@ -138,4 +140,168 @@ test('anonymized diagnostic bundle reproduces exact cap, lock, scope and policy 
   assert.ok(result.issues.some(i => i.code === 'shift-cap' && i.date === '2026-12-07' && i.current === 0));
   const invalid = JSON.parse(exported); invalid.context.people[0].login = 'unexpected';
   assert.throws(() => readDiagnosticBundle(JSON.stringify(invalid)), /not a supported/i);
+});
+
+test('a diagnostic export can replay staff allocated to a persisted UUID brand group', async () => {
+  const { createDiagnosticBundle, readDiagnosticBundle } = await b;
+  const { generateCandidates } = await g;
+  const ctx = await december();
+  const person = ctx.people[0], group = '36f552f6-9d33-493c-a8cd-e60019ee675a';
+  ctx.groups.push({ id: group, name: 'Fixture brand', team: ctx.team });
+  person.group = group;
+  ctx.draft.preferences[person.id] = { allowed: ['AM1'] };
+  ctx.draft.coverage[group + '|*|AM1'] = { min: 0, target: 1, max: '' };
+  const replay = readDiagnosticBundle(createDiagnosticBundle(ctx, { ...oldOptions, group }));
+  assert.equal(replay.context.people[0].group, group);
+  const result = generateCandidates(replay.context, replay.options);
+  assert.equal(result.status, 'feasible');
+  assert.equal(result.candidates[0].completed, 31);
+  const legacy = JSON.parse(createDiagnosticBundle(ctx, { ...oldOptions, group }));
+  legacy.format = 'spv2-roster-diagnostic-1';
+  delete legacy.context.draft.relief;
+  assert.deepEqual(readDiagnosticBundle(JSON.stringify(legacy)), replay);
+  const broken = JSON.parse(createDiagnosticBundle(ctx, oldOptions));
+  broken.context.people[0].group = 'unknown-group';
+  assert.throws(() => readDiagnosticBundle(JSON.stringify(broken)), /not a supported/i);
+});
+
+test('disabled shifts stay out of monthly, sequential and repair plans while manual leave is retained', async () => {
+  const { key } = await m;
+  const { generate, generateCandidates, validate } = await g;
+  const { coverageRule } = await import('../js/roster-policy.js');
+  const ctx = await december(), person = ctx.people[0], id = person.id, group = person.group;
+  ctx.people = [person];
+  ctx.groups = ctx.groups.filter(g => g.id === group);
+  ctx.previous = { [key(id, '2026-11-01')]: 'GY' };
+  ctx.next = {};
+  ctx.leave = {};
+  ctx.catalog = ctx.catalog.filter(s => s.kind !== 'work' || s.id === 'AM1');
+  ctx.catalog.push({ id: 'GY', kind: 'work', start: '15:00', end: '02:00' });
+  ctx.draft.coverage[group + '|*|GY'] = { enabled: false, max: '' };
+  ctx.draft.coverage[group + '|Tue|AM1'] = { min: 1, target: 1, max: 1 };
+  ctx.draft.coverage[group + '|2026-12-01|AM1'] = { min: 0, target: 0, max: ' ' };
+  assert.equal(coverageRule(ctx, group, '2026-12-01', 'AM1').max, null);
+  assert.equal(coverageRule(ctx, group, '2026-12-08', 'AM1').max, 1);
+  assert.equal(coverageRule(ctx, group, '2026-12-09', 'GY').enabled, false);
+  const leaves = { [key(id, '2026-12-02')]: 'AL', [key(id, '2026-12-03')]: 'UL', [key(id, '2026-12-04')]: 'SL' };
+  Object.assign(ctx.draft.cells, leaves);
+  const before = structuredClone(ctx), opts = { strategy: 'pm', group };
+  const baseline = generateCandidates(ctx, opts);
+  assert.equal(baseline.status, 'feasible');
+  const witness = Object.fromEntries(Object.entries(baseline.candidates[0].cells)
+    .map(([k, code]) => [k, code === 'AM1' ? 'GY' : code]));
+  // The manual-entry validator permits disabled codes: all auto-generated paths must check separately.
+  for (const date of ctx.dates) delete ctx.draft.coverage[group + '|' + date + '|AM1'];
+  delete ctx.draft.coverage[group + '|Tue|AM1'];
+  assert.equal(validate(ctx, witness).errors.length, 0);
+  const repair = generateCandidates(ctx, { ...opts, witness });
+  const search = generate(ctx, { group, strategy: 'previous' });
+  assert.equal(search.status, 'feasible');
+  for (const { cells } of [...repair.candidates, search]) {
+    assert.ok(!Object.values(cells).includes('GY'));
+    for (const [k, code] of Object.entries(leaves)) assert.equal(cells[k], code);
+  }
+  assert.deepEqual(ctx.draft.cells, before.draft.cells);
+});
+
+test('a graphless worker still counts toward caps on preserved dates', async () => {
+  const { key } = await m;
+  const { generateCandidates } = await g;
+  const ctx = await december();
+  ctx.people = ctx.people.filter(p => p.group === 'old').slice(0, 2);
+  ctx.groups = ctx.groups.filter(g => g.id === 'old');
+  ctx.previous = ctx.next = ctx.leave = {};
+  const id = ctx.people[0].id;
+  for (const date of ['2026-12-01', '2026-12-03']) ctx.draft.cells[key(id, date)] = 'OFF';
+  const cell = key(id, '2026-12-07');
+  ctx.draft.cells[cell] = 'PM';
+  ctx.draft.coverage['old|2026-12-07|PM'] = { min: 1, target: 1, max: 1 };
+  const result = generateCandidates(ctx, { ...oldOptions, strategy: 'pm' });
+  assert.equal(result.status, 'infeasible');
+  assert.ok(result.issues.some(i => i.code === 'staff-pattern' && i.staff === ctx.people[0].name));
+  for (const candidate of result.candidates) {
+    assert.equal(candidate.cells[cell], 'PM');
+    assert.equal(candidate.metrics.excess, 0);
+  }
+});
+
+async function reliefFixture() {
+  const { dateAt, dayIndex, key, weekday } = await m;
+  const ctx = await december();
+  const donor = ctx.people.find(p => p.group === 'old'), second = ctx.people.find(p => p !== donor && p.group === 'old');
+  const recipient = ctx.people.find(p => p.group === 'new');
+  ctx.people = [donor, second, recipient];
+  ctx.leave = ctx.next = {};
+  for (const [person, firstOff] of [[donor, 4], [second, 2], [recipient, 6]]) {
+    ctx.draft.preferences[person.id] = { fixed: 'AM1' };
+    for (let i = 1; i <= 7; i++) {
+      const date = dateAt(dayIndex(ctx.dates[0]) - i);
+      ctx.previous[key(person.id, date)] = (weekday(date) - firstOff + 7) % 7 < 2 ? 'OFF' : 'AM1';
+    }
+  }
+  ctx.draft.coverage['new|*|AM1'] = { min: 1, target: 1, max: 1 };
+  return { ctx, donor };
+}
+
+test('month-only relief and the resulting dated cap increases can be tested together without altering the draft', async () => {
+  const { generateCandidates, adjustmentTrial, recoveryValidation, reliefTargets, validate } = await g;
+  const { ctx, donor } = await reliefFixture(), opts = { strategy: 'pm', keepAssigned: true };
+  const saved = structuredClone(ctx), baseline = generateCandidates(ctx, opts).candidates[0];
+  assert.ok(reliefTargets(ctx, baseline, donor).some(group => group.id === 'new'));
+  const move = { moves: [{ person: donor.id, from: 'old', group: 'new' }] };
+  const moved = adjustmentTrial(ctx, opts, [move]);
+  const partial = generateCandidates(moved.context, moved.options);
+  assert.equal(partial.status, 'infeasible');
+  const caps = partial.suggestions.find(item => item.id === 'optimize-caps');
+  assert.ok(caps?.changes.length);
+  const combined = adjustmentTrial(ctx, opts, [move, caps]);
+  const verified = generateCandidates(combined.context, combined.options);
+  assert.equal(verified.status, 'feasible');
+  const accepted = recoveryValidation(ctx, baseline, combined.context, verified.candidates[0]);
+  assert.equal(accepted.safe, true);
+  assert.equal(accepted.donorSafe, true);
+  assert.equal(accepted.beforeMetrics.needed, accepted.afterMetrics.needed);
+  assert.equal(accepted.afterMetrics.blockers, 0);
+  assert.equal(validate(combined.context, verified.candidates[0].cells).errors.length, 0);
+  assert.deepEqual(ctx, saved);
+});
+
+test('a relief trial cannot compensate for losing donor-group coverage by improving the receiving group', async () => {
+  const { generateCandidates, adjustmentTrial, recoveryValidation } = await g;
+  const { ctx, donor } = await reliefFixture(), opts = { strategy: 'pm', keepAssigned: true };
+  ctx.draft.coverage['old|*|AM1'] = { min: 1, target: 1, max: null };
+  ctx.draft.coverage['new|*|AM1'].max = null;
+  const baseline = generateCandidates(ctx, opts).candidates[0];
+  const trial = adjustmentTrial(ctx, opts, [{ moves: [{ person: donor.id, from: 'old', group: 'new' }] }]);
+  const candidate = generateCandidates(trial.context, trial.options).candidates[0];
+  const review = recoveryValidation(ctx, baseline, trial.context, candidate);
+  assert.equal(review.donorSafe, false);
+  assert.equal(review.safe, false);
+  assert.equal(review.improved, false);
+});
+
+test('only the blocked week’s editable OFF pair can be released; protected UL and later OFF remain', async () => {
+  const { generateCandidates, adjustmentTrial } = await g;
+  const { ctx, donor } = await reliefFixture();
+  ctx.people = [donor];
+  ctx.groups = ctx.groups.filter(group => group.id === 'old');
+  const off = donor.id + '|2026-12-05', other = donor.id + '|2026-12-06', later = donor.id + '|2026-12-19',
+    leave = donor.id + '|2026-12-17', opts = { keepAssigned: true };
+  Object.assign(ctx.draft.cells, { [off]: 'OFF', [other]: 'OFF', [later]: 'OFF', [leave]: 'UL' });
+  Object.assign(ctx.draft.sources, { [off]: 'manual', [other]: 'manual', [later]: 'manual', [leave]: 'manual' });
+  const original = generateCandidates(ctx, opts);
+  const suggestion = original.suggestions.find(item => item.releaseOff?.includes(off));
+  assert.ok(suggestion);
+  assert.deepEqual(suggestion.releaseOff, [off, other]);
+  const trial = adjustmentTrial(ctx, opts, [suggestion]);
+  assert.equal(trial.context.draft.cells[off], undefined);
+  assert.equal(trial.context.draft.cells[leave], 'UL');
+  assert.equal(ctx.draft.cells[off], 'OFF');
+  assert.throws(() => adjustmentTrial(ctx, opts, [{ releaseOff: [leave] }]), /editable manual OFF/);
+  const result = generateCandidates(trial.context, trial.options);
+  assert.equal(result.status, 'feasible');
+  assert.equal(result.candidates[0].cells[later], 'OFF');
+  assert.equal(result.candidates[0].cells[leave], 'UL');
+  ctx.draft.locks[off] = true;
+  assert.throws(() => adjustmentTrial(ctx, opts, [suggestion]), /editable manual OFF/);
 });

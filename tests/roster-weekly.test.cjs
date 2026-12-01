@@ -15,28 +15,97 @@ async function single(team = 'Affiliate') {
   return context;
 }
 
-test('regular OFF pairs cross calendar weeks and months without counting leave as OFF', async () => {
-  const { key, weekday, dayIndex, dateAt } = await m;
-  const { generate, validate } = await g;
-  for (const phase of [0, 4, 6]) {
-    const ctx = await single(), person = ctx.people[0];
-    const start = dayIndex(ctx.dates[0]), end = dayIndex(ctx.dates.at(-1));
-    const off = date => (weekday(date) - phase + 7) % 7 < 2;
-    for (let i = 1; i <= 7; i++) {
-      for (const [source, date] of [[ctx.previous, dateAt(start - i)], [ctx.next, dateAt(end + i)]]) {
-        source[key(person.id, date)] = off(date) ? 'OFF' : 'PM';
-      }
-    }
-    const date = ctx.dates.find(date => !off(date) && date > '2026-12-06');
-    ctx.leave[key(person.id, date)] = ctx.draft.cells[key(person.id, date)] = 'AL';
-    const result = generate(ctx, { strategy: 'pm' });
-    assert.equal(result.status, 'feasible', result.reason);
-    assert.equal(result.cells[key(person.id, date)], 'AL');
-    for (const day of ctx.dates) assert.equal(result.cells[key(person.id, day)] === 'OFF', off(day), day);
-    const checked = validate(ctx, result.cells);
-    assert.equal(checked.errors.length, 0);
-    assert.equal(checked.warnings.filter(issue => issue.type === 'boundary').length, 0);
+test('both optimizers can honor different consecutive pairs in consecutive calendar weeks', async () => {
+  const { key } = await m, { generate, generateCandidates, validate } = await g;
+  const ctx = await single(), id = ctx.people[0].id;
+  ctx.previous[key(id, '2026-11-30')] = 'PM';
+  const pairs = ['03','04','09','10','15','16','21','22','28','29'].map(day => '2026-12-' + day);
+  for (const date of pairs) {
+    ctx.draft.cells[key(id, date)] = 'OFF';
+    ctx.draft.locks[key(id, date)] = true;
   }
+  const leave = key(id, '2026-12-17');
+  ctx.draft.cells[leave] = ctx.leave[leave] = 'AL';
+  const results = [generate(ctx, { strategy: 'pm' }), generateCandidates(ctx).candidates[0]];
+  for (const plan of results) {
+    assert.equal(plan.status, 'feasible', plan.reason);
+    assert.deepEqual(ctx.dates.filter(date => plan.cells[key(id, date)] === 'OFF'), pairs);
+    assert.equal(plan.cells[leave], 'AL');
+    assert.deepEqual(validate(ctx, plan.cells).errors, []);
+  }
+});
+
+test('November 30 and January 2-3 count toward their split December calendar weeks', async () => {
+  const { key, dayIndex, dateAt } = await m;
+  const { generateCandidates, validate } = await g, { coverageReport } = await p;
+  const ctx = await single(), id = ctx.people[0].id;
+  const daysOff = new Set(['2026-11-28','2026-11-29','2026-12-05','2026-12-06','2026-12-12','2026-12-13',
+    '2026-12-19','2026-12-20','2026-12-26','2026-12-27','2027-01-02','2027-01-03']);
+  // Monday Nov 30 is a retained work date. A second check below makes it OFF and requires just one more.
+  const shift = date => daysOff.has(date) ? 'OFF' : 'PM';
+  const start = dayIndex(ctx.dates[0]), end = dayIndex(ctx.dates.at(-1));
+  for (let i = 1; i <= 7; i++) {
+    const prior = dateAt(start - i), next = dateAt(end + i);
+    ctx.previous[key(id, prior)] = shift(prior);
+    if (i <= 3) ctx.next[key(id, next)] = shift(next);
+  }
+  const cells = Object.fromEntries(ctx.dates.map(date => [key(id, date), shift(date)]));
+  ctx.draft.cells = { ...cells };
+  assert.equal(validate(ctx, cells).errors.length, 0);
+  assert.equal(coverageReport(ctx, cells).offCompliant, 5);
+  assert.equal(generateCandidates(ctx, { keepAssigned: true }).status, 'feasible');
+  for (const date of ['2026-12-05', '2026-12-06']) cells[key(id, date)] = 'PM';
+  // Use known Sunday leave to break the work streak into the following week.
+  cells[key(id, '2026-12-06')] = 'UL';
+  ctx.previous[key(id, '2026-11-30')] = cells[key(id, '2026-12-01')] = 'OFF';
+  assert.equal(validate(ctx, cells).errors.length, 0);
+  ctx.next = {};
+  const provisional = validate(ctx, cells), report = coverageReport(ctx, cells);
+  assert.equal(provisional.errors.length, 0);
+  assert.ok(provisional.warnings.some(i => /Next month boundary incomplete/.test(i.label)));
+  assert.equal(report.offProvisional, 1);
+  ctx.next[key(id, '2027-01-02')] = 'PM';
+  assert.ok(validate(ctx, cells).errors.some(i => /OFF pair|regular OFF/.test(i.label)));
+});
+
+test('a preferred pair is not a lock when it overlaps manual leave', async () => {
+  const { key } = await m, { generateCandidates, validate } = await g;
+  const ctx = await single(), id = ctx.people[0].id, cell = key(id, '2026-12-10');
+  ctx.draft.preferences[id] = { fixed: 'PM', offPair: 4 };
+  ctx.draft.cells[cell] = 'SL';
+  const result = generateCandidates(ctx);
+  assert.equal(result.status, 'feasible');
+  assert.equal(result.candidates[0].cells[cell], 'SL');
+  assert.equal(result.candidates[0].metrics.leaveMet, 1);
+  assert.deepEqual(validate(ctx, result.candidates[0].cells).errors, []);
+});
+
+test('a split starting week with its OFF pair already recorded does not need extra April OFF', async () => {
+  const { contextFor, seed, key } = await m, { generateCandidates, validate } = await g;
+  const ctx = contextFor(seed(), 'Affiliate', '2026-04'), person = ctx.people[0];
+  ctx.people = [person];
+  const id = person.id;
+  ctx.previous[key(id, '2026-03-30')] = ctx.previous[key(id, '2026-03-31')] = 'OFF';
+  const result = generateCandidates(ctx, { group: person.group });
+  assert.equal(result.status, 'feasible');
+  const cells = result.candidates[0].cells;
+  assert.ok(ctx.dates.slice(0, 5).every(date => cells[key(id, date)] !== 'OFF'));
+  assert.ok(!Object.keys(cells).some(cell => cell.includes('2026-03')));
+  assert.deepEqual(validate(ctx, cells).errors, []);
+});
+
+test('a saved weaker streak limit cannot waive six days across the November boundary', async () => {
+  const { key } = await m, { generateCandidates, validate } = await g;
+  const ctx = await single(), id = ctx.people[0].id;
+  ctx.draft.rules.maxRun = 9;
+  ctx.draft.preferences[id] = { maxRun: 9 };
+  for (const date of ['2026-11-28', '2026-11-29', '2026-11-30']) ctx.previous[key(id, date)] = 'PM';
+  for (const date of ['2026-12-05', '2026-12-06']) ctx.draft.cells[key(id, date)] = 'OFF';
+  const result = generateCandidates(ctx, { keepAssigned: true });
+  assert.equal(result.status, 'infeasible');
+  assert.ok(result.issues.some(i => i.code === 'staff-pattern' && i.date === '2026-12-04'));
+  for (const date of ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04']) ctx.draft.cells[key(id, date)] = 'PM';
+  assert.ok(validate(ctx).errors.some(i => /Too many consecutive workdays.*2026-12-04/.test(i.label)));
 });
 
 test('isolated and excessive OFF, missing boundary and incompatible locks are explicit', async () => {
@@ -80,10 +149,26 @@ test('Affiliate allows only configured pair-eve adjustments and CSP retains over
   assert.ok(validate(csp).errors.some(e => /Insufficient rest/.test(e.label)));
 });
 
+test('a permitted Sunday shift change requires Monday and Tuesday OFF in the next calendar week', async () => {
+  const { key } = await m, { validate } = await g;
+  const ctx = await single(), id = ctx.people[0].id;
+  const off = new Set(['03','04','07','08','12','13','19','20','26','27','30','31'].map(d => '2026-12-' + d));
+  // Use only Mon/Tue OFF that week, with leave bridging the next work streak.
+  off.delete('2026-12-12'); off.delete('2026-12-13');
+  for (const date of ctx.dates) ctx.draft.cells[key(id, date)] =
+    off.has(date) ? 'OFF' : date === '2026-12-06' ? 'PM1' : date === '2026-12-13' ? 'AL' : 'PM';
+  assert.deepEqual(validate(ctx).errors, []);
+  ctx.draft.cells[key(id, '2026-12-07')] = 'PM1';
+  ctx.draft.cells[key(id, '2026-12-09')] = 'OFF';
+  assert.ok(validate(ctx).errors.some(i => /Shift transition is not allowed.*2026-12-06/.test(i.label)));
+});
+
 test('known next-month OFF or rest conflict blocks generation', async () => {
   const { key } = await m;
   const { generate, validate } = await g;
   const ctx = await single('CSP'), id = ctx.people[0].id;
+  ctx.draft.rules.rest = 0;
+  ctx.draft.preferences[id] = { rest: 0 };
   ctx.draft.cells[key(id, '2026-12-31')] = 'NIGHT';
   ctx.draft.locks[key(id, '2026-12-31')] = true;
   ctx.next[key(id, '2027-01-01')] = 'DAY';

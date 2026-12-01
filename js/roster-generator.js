@@ -28,7 +28,7 @@ function initialState(context, person, edges, rules) {
     if (shift?.kind === "work") state.end = interval(prior, shift)[1];
     if (edges) {
       state.pairRun = shift?.kind === "off" ? state.pairRun + 1 : 0;
-      if (!shift || state.pairRun >= 2) { state.cycleShift = ""; state.changed = false; }
+      if (!shift || state.pairRun >= 2) { if (!rules.strictContinuity || !shift) state.cycleShift = ""; state.changed = false; }
       if (shift?.kind === "work") {
         state.changed ||= Boolean(state.cycleShift && state.cycleShift !== shift.id);
         state.cycleShift = shift.id;
@@ -76,20 +76,20 @@ function advance(state, date, shift, rules) {
       next.phases = (rules.weekMasks?.get(weekOf(date)) ?? allPairs) & (state.carryOff ? 1 << 1 : allPairs);
       next.carryOff = false;
     }
-    if (shift) next.phases &= phasesFor(date, shift.kind === "off");
+    if (shift && weekOf(date) !== rules.historicalConflictWeek) next.phases &= phasesFor(date, shift.kind === "off");
     if (shift?.kind === "work" && state.cycleShift && shift.id !== state.cycleShift) {
       const adjacent = rules.transitions.some(([a, b]) => a === state.cycleShift && b === shift.id || b === state.cycleShift && a === shift.id);
       const week = weekOf(date) + (offset === 6 ? 1 : 0);
       const onEve = (rules.eveMasks?.get(week) ?? allPairs) &
         (offset === 6 ? (rules.weekMasks?.get(week) ?? allPairs) & (1 << 1) : next.phases & endingPhase(date));
-      if (!adjacent || !onEve || state.changed) problems.push("Shift transition is not allowed before an OFF pair");
+      if (!adjacent || !onEve || state.changed || rules.strictContinuity && state.pairRun >= 2) problems.push("Shift transition is not allowed before an OFF pair");
       else if (offset === 6) next.carryOff = true;
       else next.phases = onEve;
       next.changed = true;
     }
     if (!next.phases && (!offset || state.phases)) problems.push("Exactly two consecutive regular OFF days are required per Monday-Sunday week");
     next.pairRun = shift?.kind === "off" ? state.pairRun + 1 : 0;
-    if (next.pairRun >= 2) { next.cycleShift = ""; next.changed = false; }
+    if (next.pairRun >= 2) { if (!rules.strictContinuity) next.cycleShift = ""; next.changed = false; }
     else if (shift?.kind === "work") next.cycleShift = shift.id;
     else if (!shift) next.cycleShift = "";
   } else {
@@ -102,7 +102,7 @@ function advance(state, date, shift, rules) {
 }
 function rulesFor(context, person, edges, keepAssigned = false) {
   const rules = staffRules(context, person.id), paired = pairedPolicy(context);
-  return { ...rules, paired, transitions: context.transitions || [],
+  return { ...rules, paired, strictContinuity: context.team === "Affiliate", transitions: context.team === "Affiliate" ? [["AM", "AM1"], ["AM1", "PM1"], ["PM1", "PM"]] : context.transitions || [],
     ...(paired ? { maxRun: Number.isInteger(rules.maxRun) && rules.maxRun > 0 ? Math.min(6, rules.maxRun) : 6,
       rest: Number.isFinite(rules.rest) ? Math.max(11, rules.rest) : 11,
       weekMasks: weekMasks(context, person, edges, keepAssigned), nextCatalog: context.nextCatalog || context.catalog } : {}) };
@@ -150,7 +150,7 @@ export function recoveryValidation(context, baseline, trial, candidate) {
   const protectedCells = context.people.every(p => context.dates.every(date => {
     const k = key(p.id, date);
     if (context.leave[k] && scope.has(p.id)) return candidate.cells[k] === context.leave[k];
-    if (!scope.has(p.id) || isLocked(context, p.id, date)) return (candidate.cells[k] || "") === (context.draft.cells[k] || "");
+    if (!scope.has(p.id) || isLocked(context, p.id, date) || trial.draft.sources?.[k] === "manual") return (candidate.cells[k] || "") === (context.draft.cells[k] || "");
     return true;
   }));
   const scoped = validate(trial, candidate.cells, { people: scope, groups: candidate.scopeGroups });
@@ -172,11 +172,11 @@ export function recoveryValidation(context, baseline, trial, candidate) {
         overflow(after.shifts[i].count, after.shifts[i].max) <= overflow(s.count, s.max));
   });
   const noNewBlockers = next.errors.every(e => coverageIssue(e) || existing(e));
-  const improved = noNewBlockers && b.blockers <= a.blockers && b.shortfall <= a.shortfall && b.excess <= a.excess &&
-    b.assigned >= a.assigned && b.leaveMet >= a.leaveMet && b.paired >= a.paired &&
-    (b.blockers < a.blockers || b.shortfall < a.shortfall || b.excess < a.excess);
+  const nonWorsening = noNewBlockers && b.blockers <= a.blockers && b.shortfall <= a.shortfall && b.excess <= a.excess &&
+    b.assigned >= a.assigned && b.leaveMet >= a.leaveMet && b.paired >= a.paired;
+  const improved = nonWorsening && (b.blockers < a.blockers || b.shortfall < a.shortfall || b.excess < a.excess || b.assigned > a.assigned);
   return { safe: safe && donorSafe, donorSafe, before: a.blockers, after: b.blockers,
-    beforeMetrics: stats(a), afterMetrics: stats(b), improved: safe && donorSafe && improved };
+    beforeMetrics: stats(a), afterMetrics: stats(b), improved: safe && donorSafe && improved, nonWorsening: safe && donorSafe && nonWorsening };
 }
 function coverageMatching(slots, limits) {
   const matched = [];
@@ -320,7 +320,7 @@ export function diagnose(context, options = {}) {
       const k = key(p.id, date), saved = context.draft.cells[k];
       const outside = p.group !== group || !selected.has(p.id);
       return { saved, locked: isLocked(context, p.id, date), outside, leave: context.leave[k],
-        retained: Boolean(outside || isLocked(context, p.id, date) || options.keepAssigned && saved) };
+        retained: Boolean(outside || isLocked(context, p.id, date) || context.draft.sources?.[k] === "manual" && saved || options.keepAssigned && saved) };
     };
     const masks = new Map();
     for (const p of people.filter(person => selected.has(person.id))) {

@@ -51,7 +51,7 @@ export function weekMasks(context, person, edges, keepAssigned = false, cells = 
   for (const date of context.dates) {
     const cell = key(person.id, date), saved = cells[cell];
     if (context.leave[cell] || heldBlank(context, cell)) fit(date, false);
-    else if ((keepAssigned || isLocked(context, person.id, date)) && context.catalog.some(s => s.id === saved)) {
+    else if ((keepAssigned || context.draft.sources?.[cell] === "manual" || isLocked(context, person.id, date)) && context.catalog.some(s => s.id === saved)) {
       fit(date, saved === "OFF");
     }
   }

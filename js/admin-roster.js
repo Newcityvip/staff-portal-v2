@@ -1474,7 +1474,11 @@ function recoveryDialog(result, options, guard, trial = null, before = null) {
   const restart = (proposals = []) => {
     if (!guard()) { $("dialog").close(); return notify("Draft changed. Generate again."); }
     $("dialog").close();
-    launchGeneration({ ...options, retry: true }, proposals, result.suggestions, before || result.candidates?.[0]?.metrics);
+    // Keep the original candidate as the comparison baseline so a safe partial
+    // improvement can be reviewed and explicitly committed to the draft.
+    const flow = proposals.length && result.candidates?.length && !trial ? { result, options } : undefined;
+    launchGeneration({ ...options, retry: true }, proposals, result.suggestions,
+      before || result.candidates?.[0]?.metrics, null, flow);
   };
   const apply = button("Apply & Regenerate", () => restart(selectedItems.filter(entry => entry.control.checked).map(entry => entry.item)));
   apply.disabled = true;

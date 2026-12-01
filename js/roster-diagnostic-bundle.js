@@ -69,7 +69,7 @@ export function readDiagnosticBundle(text) {
     groupPattern.test(g.id) && !["unassigned", "__proto__", "constructor", "prototype"].includes(g.id) && g.team === context.team) ||
     !unique(groups, "id")) fail();
   const groupSet = new Set([...groups.map(g => g.id), "unassigned"]);
-  if (!list(people, 40, p => byFields(p, ["id", "name", "team", "group"]) &&
+  if (!list(people, 40, p => byFields(p, ["id", "name", "team", "group"], v => typeof v === "string" && v.length <= 45) &&
     /^Staff-\d{2}$/.test(p.id) && p.name === p.id && p.team === context.team && groupSet.has(p.group)) || !unique(people, "id")) fail();
   const peopleSet = new Set(people.map(p => p.id));
   const catalog = value => list(value, 16, s => byFields(s, shiftFields) && codePattern.test(s.id) &&

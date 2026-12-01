@@ -294,8 +294,11 @@ export function diagnose(context, options = {}) {
         const step = advance(state, date, shift, rules);
         for (const problem of step.problems) {
           if (!state.phases && problem.startsWith("Exactly")) continue;
+          const offConflict = paired && shift && problem.startsWith("Exactly");
           // A blank between known shifts can change cycle continuity, but cannot add rest.
-          add("retained-policy", problem, ref, shift?.id || "Blank", "Current mandatory roster rules",
+          add("retained-policy", problem, ref, shift?.id || "Blank",
+            offConflict ? "OFF pairs still compatible before this date: " + phaseIndices(state.phases).map(i => pairNames[i]).join(", ") :
+              "Current mandatory roster rules",
             "Review retained cells, leave and adjacent-month assignments.");
           if (options.keepAssigned && retained && !locked && !leave) refill();
         }
@@ -565,13 +568,18 @@ function generateMonthly(context, options, progress, check = diagnose(context, o
   const profiles = options.trial ? [primary] : [primary, ...["balanced", "pm", "demand"].filter(profile => profile !== primary)];
   const { candidates: plans, impossible } = optimizeMonth(context, options, { selected, groups }, monthConstraints, profiles, progress);
   if (options.witness) {
-    const cells = { ...context.draft.cells };
-    for (const id of scopePeople) for (const date of context.dates) {
+    const cells = { ...context.draft.cells }, shifts = lookup(context.catalog);
+    let allowed = true;
+    for (const { id, group } of context.people.filter(person => scopePeople.includes(person.id))) for (const date of context.dates) {
       const k = key(id, date);
-      if (!(options.keepAssigned && cells[k])) cells[k] = options.witness[k];
+      const code = options.witness[k];
+      if (code === cells[k] || (options.keepAssigned && cells[k])) continue;
+      if (shifts.get(code)?.kind === "work" && !coverageRule(context, group, date, code).enabled) allowed = false;
+      cells[k] = code;
     }
-    const checked = validate(context, cells, { people: new Set(scopePeople), groups });
-    if (!checked.errors.length) plans.push({ cells, variant: plans.length, profile: "Tested coverage plan" });
+    if (allowed && !validate(context, cells, { people: new Set(scopePeople), groups }).errors.length) {
+      plans.push({ cells, variant: plans.length, profile: "Tested coverage plan" });
+    }
   }
   const seen = new Set();
   const candidates = plans.map(plan => {

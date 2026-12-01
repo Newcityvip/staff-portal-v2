@@ -143,23 +143,30 @@ function optimizeGroup(context, group, profile, passCount, salt) {
     if (!changed) break;
   }
   // Release two patterns at once so a local minimum need not trap both people in place.
-  let gaps = hardGaps(plan), attempts = 0;
+  let gaps = hardGaps(plan);
   const order = people.map((_, i) => (i + salt) % people.length).filter(i => paths[i]);
-  for (const [j, first] of order.entries()) {
-    for (const second of order.slice(j + 1)) {
-      if (!gaps || attempts++ >= 20) break;
-      const a = paths[first], b = paths[second];
-      count(plan, a, -1); count(plan, b, -1);
-      const nextB = assign(second), nextA = assign(first);
-      const nextGaps = hardGaps(plan);
-      if (nextGaps < gaps) {
-        paths[first] = nextA; paths[second] = nextB; gaps = nextGaps;
-      } else {
-        count(plan, nextA, -1); count(plan, nextB, -1);
-        count(plan, a, 1); count(plan, b, 1);
+  const pairs = order.flatMap((first, i) => order.slice(i + 1).map((second, j) => [first, second, 2 * i + j + 1]));
+  // Interleave the first member rather than spending the repair budget on one person.
+  pairs.sort((a, b) => a[2] - b[2]);
+  for (const [first, second] of pairs.slice(0, 48)) {
+    if (!gaps) break;
+    const a = paths[first], b = paths[second];
+    count(plan, a, -1); count(plan, b, -1);
+    let best = gaps, replacement;
+    for (const [x, y] of [[first, second], [second, first]]) {
+      const nextX = assign(x), nextY = assign(y);
+      const score = hardGaps(plan);
+      if (score < best) {
+        best = score;
+        replacement = x === first ? [nextX, nextY] : [nextY, nextX];
       }
+      count(plan, nextX, -1); count(plan, nextY, -1);
     }
-    if (!gaps || attempts >= 20) break;
+    if (replacement) {
+      [paths[first], paths[second]] = replacement;
+      gaps = best;
+    }
+    count(plan, paths[first], 1); count(plan, paths[second], 1);
   }
   const cells = {};
   for (const [i, person] of people.entries()) paths[i]?.forEach((code, day) => {
@@ -184,7 +191,8 @@ export function optimizeMonth(context, options, scope, constraints, profiles, pr
       if (!graph) impossible.push({ person: p, group });
       return graph;
     });
-    const fixedPaths = members.filter(p => !selected.has(p.id)).map(p => context.dates.map(date =>
+    const withoutPath = new Set(people.filter((_, i) => !graphs[i]).map(p => p.id));
+    const fixedPaths = members.filter(p => !selected.has(p.id) || withoutPath.has(p.id)).map(p => context.dates.map(date =>
       shifts.findIndex(s => s.id === context.draft.cells[key(p.id, date)])));
     groupPlans.push({ shifts, settings, people, graphs, fixedPaths });
   }

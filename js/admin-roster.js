@@ -1,3 +1,4 @@
+import { smartFixes } from "./roster-smart-fixes.js";
 import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAssignments, contextFor,
   createHistory, datesFor, draftFor, groupOf, importedLeave, isLocked, isManualLock, key, overrideApprovedLeave, previousPattern,
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
@@ -865,6 +866,40 @@ function rulesDialog() {
   ]);
 }
 
+function smartAdjustmentsDialog() {
+  const revision = history.current, scope = [team, month];
+  const status = make("p", "Calculating safe assignment changes…", { role: "status" });
+  openDialog("Smart Adjustments", [status]);
+  setTimeout(() => {
+    if (!status.isConnected || !$('dialog').open) return;
+    try {
+      const result = smartFixes(current);
+      const guard = () => revision === history.current && team === scope[0] && month === scope[1];
+      const apply = () => {
+        if (!guard()) return notify("Draft changed. Recalculate adjustments.");
+        const checked = validate(current, result.cells);
+        if (checked.errors.length !== result.after || result.after >= result.before) return notify("Adjustments no longer improve validation.");
+        $('dialog').close(); preview = false;
+        editDraft(d => assignmentsFromGeneration(d, result.cells));
+        lastRecovery = history.current;
+        $('undo-recovery').hidden = false;
+        confirmDialog();
+      };
+      openDialog("Smart Adjustments", [
+        make("p", `Blocking issues: ${result.before} → ${result.after}. No settings or protected assignments changed.`),
+        ...result.steps.map(step => {
+          const details = make("details");
+          details.append(make("summary", `${step.person}: ${step.changes.length} changes (${step.before} → ${step.after} issues)`),
+            reportTable(["Date", "Before", "After"], step.changes.map(c => [c.date, c.old || "—", c.code])));
+          return details;
+        }),
+        ...(!result.steps.length ? [make("p", "No safe improvement found by the fixed-pair search. Existing assignments remain unchanged. Review generation diagnostics for other alternatives.")] : []),
+        row(...(result.steps.length ? [button("Apply All Compatible Fixes", apply, { class: "primary" })] : []), button("Back to review", confirmDialog))
+      ]);
+    } catch (error) { status.textContent = "Adjustment calculation failed: " + error.message; }
+  }, 30);
+}
+
 function confirmDialog() {
   const issues = validate(current);
   if (issues.errors.length) {
@@ -874,7 +909,7 @@ function confirmDialog() {
       make("p", "Publishing is blocked until these mandatory issues are resolved."),
       reasons,
       ...(issues.warnings.length ? [make("h3", "Non-blocking warnings"), validationSummary({ errors: [], warnings: issues.warnings }, false)] : []),
-      row(button("Back to editor", () => { $("dialog").close(); preview = false; render(); }))
+      row(button("Calculate Smart Adjustments", smartAdjustmentsDialog, { class: "primary" }), button("Back to editor", () => { $("dialog").close(); preview = false; render(); }))
     ]);
     return;
   }

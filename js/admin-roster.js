@@ -875,14 +875,26 @@ function smartAdjustmentsDialog() {
     try {
       const result = smartFixes(current);
       const caps = suggestOffCapCorrections(current, result.cells);
+      const rules = { ...current.draft.rules, approvedOpeningOff: { ...current.draft.rules.approvedOpeningOff } };
+      const boundaryChanges = [];
+      const base = { ...current, draft: { ...current.draft, demand: caps.demand, rules } };
+      for (const issue of validate(base, result.cells).errors) {
+        if (issue.type !== "boundary" || !issue.label.endsWith("no OFF pair fits the starting calendar week.")) continue;
+        const id = issue.cell.split("|")[0];
+        const before = validate(base, result.cells).errors.length;
+        rules.approvedOpeningOff[id] = current.dates[0];
+        if (validate(base, result.cells).errors.length < before) boundaryChanges.push(issue.label);
+        else delete rules.approvedOpeningOff[id];
+      }
+      caps.after = validate(base, result.cells).errors.length;
       const guard = () => revision === history.current && team === scope[0] && month === scope[1];
       const apply = () => {
         if (!guard()) return notify("Draft changed. Recalculate adjustments.");
-        const trial = { ...current, draft: { ...current.draft, demand: caps.demand } };
+        const trial = { ...current, draft: { ...current.draft, demand: caps.demand, rules } };
         const checked = validate(trial, result.cells);
         if (checked.errors.length !== caps.after || caps.after >= result.before) return notify("Adjustments no longer improve validation.");
         $('dialog').close(); preview = false;
-        editDraft(d => { assignmentsFromGeneration(d, result.cells); d.demand = caps.demand; });
+        editDraft(d => { assignmentsFromGeneration(d, result.cells); d.demand = caps.demand; d.rules = rules; });
         lastRecovery = history.current;
         $('undo-recovery').hidden = false;
         confirmDialog();
@@ -896,7 +908,8 @@ function smartAdjustmentsDialog() {
           return details;
         }),
         ...(caps.changes.length ? [make("h3", "Proposed date-specific OFF cap exceptions"), reportTable(["Group", "Date", "Current cap", "Proposed cap"], caps.changes.map(c => [c.group, c.date, c.old, c.code]))] : []),
-        ...(!result.steps.length && !caps.changes.length ? [make("p", "No safe improvement found. Existing assignments remain unchanged.")] : []),
+        ...(boundaryChanges.length ? [make("h3", "Opening-week exception (December 28–January 3)"), ...boundaryChanges.map(label => make("p", label + " Approve this week only; assignments remain unchanged."))] : []),
+        ...(!result.steps.length && !caps.changes.length && !boundaryChanges.length ? [make("p", "No safe improvement found. Existing assignments remain unchanged.")] : []),
         row(...(caps.after < result.before ? [button("Approve & Apply", apply, { class: "primary" })] : []), button("Back to review", confirmDialog))
       ]);
     } catch (error) { status.textContent = "Adjustment calculation failed: " + error.message; }

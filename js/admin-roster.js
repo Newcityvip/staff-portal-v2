@@ -1,4 +1,4 @@
-import { smartFixes } from "./roster-smart-fixes.js";
+import { smartFixes, suggestOffCapCorrections } from "./roster-smart-fixes.js";
 import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAssignments, contextFor,
   createHistory, datesFor, draftFor, groupOf, importedLeave, isLocked, isManualLock, key, overrideApprovedLeave, previousPattern,
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
@@ -874,27 +874,30 @@ function smartAdjustmentsDialog() {
     if (!status.isConnected || !$('dialog').open) return;
     try {
       const result = smartFixes(current);
+      const caps = suggestOffCapCorrections(current, result.cells);
       const guard = () => revision === history.current && team === scope[0] && month === scope[1];
       const apply = () => {
         if (!guard()) return notify("Draft changed. Recalculate adjustments.");
-        const checked = validate(current, result.cells);
-        if (checked.errors.length !== result.after || result.after >= result.before) return notify("Adjustments no longer improve validation.");
+        const trial = { ...current, draft: { ...current.draft, demand: caps.demand } };
+        const checked = validate(trial, result.cells);
+        if (checked.errors.length !== caps.after || caps.after >= result.before) return notify("Adjustments no longer improve validation.");
         $('dialog').close(); preview = false;
-        editDraft(d => assignmentsFromGeneration(d, result.cells));
+        editDraft(d => { assignmentsFromGeneration(d, result.cells); d.demand = caps.demand; });
         lastRecovery = history.current;
         $('undo-recovery').hidden = false;
         confirmDialog();
       };
       openDialog("Smart Adjustments", [
-        make("p", `Blocking issues: ${result.before} → ${result.after}. No settings or protected assignments changed.`),
+        make("p", `Blocking issues: ${result.before} → ${caps.after}. Proposed date-specific OFF cap changes require your approval. Protected assignments remain unchanged.`),
         ...result.steps.map(step => {
           const details = make("details");
           details.append(make("summary", `${step.person}: ${step.changes.length} changes (${step.before} → ${step.after} issues)`),
             reportTable(["Date", "Before", "After"], step.changes.map(c => [c.date, c.old || "—", c.code])));
           return details;
         }),
-        ...(!result.steps.length ? [make("p", "No safe improvement found by the fixed-pair search. Existing assignments remain unchanged. Review generation diagnostics for other alternatives.")] : []),
-        row(...(result.steps.length ? [button("Apply All Compatible Fixes", apply, { class: "primary" })] : []), button("Back to review", confirmDialog))
+        ...(caps.changes.length ? [make("h3", "Proposed date-specific OFF cap exceptions"), reportTable(["Group", "Date", "Current cap", "Proposed cap"], caps.changes.map(c => [c.group, c.date, c.old, c.code]))] : []),
+        ...(!result.steps.length && !caps.changes.length ? [make("p", "No safe improvement found. Existing assignments remain unchanged.")] : []),
+        row(...(caps.after < result.before ? [button("Approve & Apply", apply, { class: "primary" })] : []), button("Back to review", confirmDialog))
       ]);
     } catch (error) { status.textContent = "Adjustment calculation failed: " + error.message; }
   }, 30);

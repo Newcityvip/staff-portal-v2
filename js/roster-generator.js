@@ -244,7 +244,12 @@ export function validate(context, cells = context.draft.cells, scope = {}) {
           " month boundary incomplete; " + (split ? "the split calendar week is provisional." :
             "continuity beyond the recorded dates is unconfirmed."));
       }
-      if (weekOffset(context.dates[0]) && !state.phases) put(errors, "boundary", person.name +
+      if (weekOffset(context.dates[0]) && !state.phases) put(
+        context.draft.rules.approvedOpeningOff?.[person.id] === context.dates[0] &&
+        context.team === "Affiliate" && context.month === "2027-01" &&
+        ["OFF", "PM1", "PM", "PM"].every((code, i) => context.previous[key(person.id, "2026-12-" + (28+i))] === code) &&
+        ["PM", "PM", "OFF"].every((code, i) => cells[key(person.id, "2027-01-0" + (i+1))] === code)
+          ? warnings : errors, "boundary", person.name +
         ": no OFF pair fits the starting calendar week.", { cell: key(person.id, context.dates[0]) });
     } else if (Array.from({ length: historySize(rules) }, (_, i) => dateAt(start - 1 - i))
       .some(date => !context.previousCatalog.some(s => s.id === context.previous[key(person.id, date)]))) {

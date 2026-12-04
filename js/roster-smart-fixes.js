@@ -1,5 +1,5 @@
 import { key, isLocked, protectedNonWork } from './roster-model.js';
-import { coverageRule, eligible, staffRules } from './roster-policy.js';
+import { coverageRule, coverageReport, eligible, staffRules } from './roster-policy.js';
 import { pairedPolicy, phasesFor, phaseIndices, allPairs } from './roster-weekly.js';
 import { validate } from './roster-generator.js';
 
@@ -39,4 +39,20 @@ export function smartFixes(context, limit = 5) {
     cells = best.trial; checked = best.result;
   }
   return { cells, before, after: checked.errors.length, steps };
+}
+
+// Propose explicit date-only capacity exceptions; never reduce coverage floors.
+export function suggestOffCapCorrections(context, cells = context.draft.cells) {
+  const demand = { ...context.draft.demand }, changes = [];
+  const before = validate(context, cells);
+  if (!pairedPolicy(context)) return { demand, changes, before: before.errors.length, after: before.errors.length };
+  for (const day of coverageReport(context, cells).daily) {
+    if (day.demand.maxOff === null || day.off <= day.demand.maxOff || day.shortfall ||
+        day.shifts.some(s => s.max !== null && s.max !== undefined && s.count > s.max)) continue;
+    demand[day.group + "|" + day.date] = { ...day.demand, maxOff: day.off };
+    changes.push({ group: day.name, date: day.date, old: day.demand.maxOff, code: day.off });
+  }
+  const trial = { ...context, draft: { ...context.draft, demand } };
+  const after = validate(trial, cells);
+  return { demand, changes, before: before.errors.length, after: after.errors.length };
 }

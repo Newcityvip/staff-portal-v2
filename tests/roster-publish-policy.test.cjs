@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 
 test('January opening-week exception is specific to the authorized staff, history and exact assignments', async () => {
   const { prepare } = await import('../backend/roster-publish-validator.js');
+  const { validate } = await import('../js/roster-generator.js');
   const { prepareRosterSource, sourceDraft, publicationConfiguration } = await import('../js/roster-source.js');
   const { contextFor, weekday } = await import('../js/roster-model.js');
   const team = 'Affiliate', month = '2027-01', id = 'STAFF-TEST';
@@ -23,7 +24,9 @@ test('January opening-week exception is specific to the authorized staff, histor
   ctx.draft.rules.approvedOpeningOff = { [id]: '2027-01-01' };
   const approved = publicationConfiguration(ctx);
   const result = prepare(source, team, month, approved, approved, records);
+  const asCells = rows => Object.fromEntries(rows.map(r => [r.staffId + '|' + r.date, r.shift]));
   assert.equal(result.counts.conflicting, 0, result.conflicts.join('\n'));
+  assert.deepEqual(result.conflicts, validate(ctx, asCells(records)).errors.map(e => e.label));
   assert.deepEqual(result.exceptions.opening, [{ staffId: id, weekStart: '2026-12-28', weekEnd: '2027-01-03' }]);
   assert.ok(result.changed.every(r => r.date.startsWith(month)));
   const wrongPerson = structuredClone(source);
@@ -32,5 +35,7 @@ test('January opening-week exception is specific to the authorized staff, histor
   const changed = records.map(row => row.date === '2027-01-02' ? { ...row, shift: 'OFF' } : row);
   assert.throws(() => prepare(source, team, month, approved, approved, changed), /history changed/);
   const later = records.map(row => row.date === '2027-01-10' ? { ...row, shift: 'PM' } : row);
-  assert.ok(prepare(source, team, month, approved, approved, later).counts.conflicting);
+  const conflicts = prepare(source, team, month, approved, approved, later).conflicts;
+  assert.ok(conflicts.length);
+  assert.deepEqual(conflicts, validate(ctx, asCells(later)).errors.slice(0, 15).map(e => e.label));
 });

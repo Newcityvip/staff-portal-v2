@@ -10,7 +10,7 @@ const gap = (n, min, max) => Math.max(0, positive(min) - n) + Math.max(0, n - ca
 
 // A node keeps only scheduling state that can affect future legality.
 const signature = (state, rules) => [state.phases, state.run, state.end, state.cycleShift, Math.min(2, state.pairRun),
-  state.changed, state.carryOff, rules.restrictRotation ? state.monthShift : ""].join("|");
+  state.changed, state.carryOff, rules.restrictRotation || rules.strictContinuity ? state.monthShift : ""].join("|");
 
 export function staffGraph(context, person, options, constraints, shifts, settings, onFailure = () => {}) {
   const edges = boundary(context, person.id);

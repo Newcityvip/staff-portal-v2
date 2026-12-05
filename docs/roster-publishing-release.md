@@ -1,8 +1,8 @@
 # Roster publishing release runbook
 
-**Do not enable production publishing yet.** Stage both repositories
-together, clear the remaining roster regression failures, and verify the
-maintenance controls below before production enablement.
+**Publishing stays off.** This runbook is for a separately approved
+release. A green isolated suite does not prove that all writers on the
+production workbook are fenced.
 
 Review [Staff Portal PR #13](https://github.com/Newcityvip/staff-portal-v2/pull/13)
 with [Leave Management PR #26](https://github.com/Newcityvip/staff-leave-management-v1/pull/26).
@@ -27,27 +27,27 @@ is released, and release is idempotent. A released window cannot be
 reopened by a delayed request. The Leave Portal's ordinary pause/resume
 controls cannot release this fence.
 
-## Existing regression release gate
+## Regression evidence
 
-The pre-fence PR #13 commit `c06f9c9e39bd76d94cd861ec128579f8b80635ed`
-reproduces all 12 known failures in an isolated archive. Eight are
-browser timeouts waiting for recovery, allocation, or confirmation UI
-states. One asserts a PM-count gain after a cap adjustment; one stops
-on the manually constructed GY witness validation, before it reaches the
-generator assertions. Two fail on Affiliate shift-transition validation.
-None demonstrates a bypass of the fence, signed approval, or read-back.
-The policy failures nevertheless block release because preview uses the
-same validator family. Resolve them and re-verify the browser workflow
-before enabling production publishing. The assertions are unchanged.
+See the [per-test root causes and resolutions](roster-regression-remediation.md).
+Run both complete suites at the exact two reviewed heads before release
+and do not proceed with a failing policy, workflow, or fence test. The
+credential-gated Google Sheets adapter test is optional in local CI;
+it is not a substitute for rehearsing the actual Apps Script writer with
+both applications against a disposable workbook before production.
 
-## Staging and deployment order, with publishing off
+## Staging and release order, with publishing off
 
-1. Record active Apps Script versions, Cloudflare revisions, and the Pages
+1. Stage both draft heads against disposable data, not the production
+   workbook. Record active Apps Script versions, Cloudflare revisions, and the Pages
    commit. Keep existing deployment URLs, secrets and bindings. Do not
    modify or delete `04_Schedule_Master_BACKUP`.
-2. Stage the companion Leave worker changes in `src/roster-control.ts`,
+2. After a later explicit release approval, merge Leave PR #26 first.
+   Deploy its reviewed worker changes in `src/roster-control.ts`,
    `src/roster-writeback.ts`, and `src/records.ts` first. Preserve the existing
-   D1 database, calendar, Telegram, cron, mirror and Worker bindings. Then
+   D1 database, calendar, Telegram, cron, mirror and Worker bindings; use the
+   current production deployment configuration, not the repo's default
+   Telegram-disabled dry-run configuration. Then
    replace **only** the standalone writer `integrations/roster-writer/Code.gs`
    on the existing writer deployment. Do not replace the mirror project.
    Keep its existing `ROSTER_WRITE_MODE=standalone`. Set
@@ -64,11 +64,13 @@ before enabling production publishing. The assertions are unchanged.
    mechanism. Keep `ROSTER_PUBLISH_ENABLED="0"`.
 4. Apply the reviewed publish-route diff to the existing Staff Portal
    Worker, preserving its `GAS_URL`, IP trust, signing secret, and all
-   unrelated settings. Keep Worker `ROSTER_PUBLISH_ENABLED=0`. GitHub
-   Pages builds from `main`; keep frontend `rosterPublishEnabled=false`
-   during disabled rollout. Verify legacy behavior and authenticated reads
-   before requesting a separate approval for enablement. No merge or deploy
-   is authorized by this runbook.
+   unrelated settings. Keep Worker `ROSTER_PUBLISH_ENABLED=0`. Verify
+   authenticated reads and legacy behavior on both systems. Merge Staff
+   Portal PR #13 last, only after those compatibility checks pass: merging
+   `main` triggers GitHub Pages. Keep `rosterPublishEnabled=false`,
+   verify the build SHA and public asset hashes, then verify draft
+   recovery and simulated confirmation. Enablement requires separate
+   approval and the verified maintenance controls below.
 5. Rehearse with a disposable workbook. In Staff Portal V2, run:
    `LEAVE_WRITER_SOURCE=<absolute path to companion Code.gs> node --test tests/roster-live.test.cjs tests/roster-publish-policy.test.cjs tests/roster-publish.test.cjs`.
    Set the environment variable using your shell's equivalent syntax.

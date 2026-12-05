@@ -35,7 +35,7 @@ async function fixture({ publishing = false, fault = false, documentStore = true
       ['A1','Affiliate','2027-01-01','2027-01','AM','09:00','18:00','WORKING']]
   };
   const events = [], reads = [], writes = [];
-  let lockHeld = false, verifiedWindow = false;
+  let lockHeld = false, verifiedWindow = false, leaveProof;
   if (publishing) {
     const { fixtureRows } = require('../scripts/roster-fixture.cjs');
     const teams = ['Affiliate', 'CSP'].map(team => fixtureRows(team, '2026-12'));
@@ -77,6 +77,13 @@ async function fixture({ publishing = false, fault = false, documentStore = true
       return lockHeld = true;
     }, releaseLock() { lockHeld = false; } }) },
     SpreadsheetApp: { flush: () => { if (fault) throw Error('Mock response lost after write'); } },
+    UrlFetchApp: { fetch: (url, options) => {
+      assert.equal(url, 'https://script.google.com/macros/s/leave-fixture/exec');
+      const request = JSON.parse(options.payload);
+      assert.equal(request.action, 'roster_drain');
+      const result = leaveProof?.(request) || { idle: true, nonce: request.nonce };
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify(result) };
+    } },
     Utilities: {
       Charset: { UTF_8: 'UTF-8' }, DigestAlgorithm: { SHA_256: 'sha256' },
       computeHmacSha256Signature: (input, key) => [...crypto.createHmac('sha256', key).update(input).digest()],
@@ -121,6 +128,11 @@ async function fixture({ publishing = false, fault = false, documentStore = true
     return { action: 'roster_v1', time, nonce, ip, payload, signature: await rosterSignature(bridge, time, nonce, ip, payload) };
   }
   return { events, reads, rows, props, env, send, auth, snapshot, direct, signed, writes,
+    clock: () => clock, leaveProof: fn => { leaveProof = fn; },
+    stubLegacyWriters() {
+      context.uploadScheduleCsv = () => ({ ok: true, which: 'csv' });
+      context.updateSingleStaffSchedule = () => ({ ok: true, which: 'single' });
+    },
     openWindow: () => { verifiedWindow = true; context.rosterVerifiedPublishingWindow = () => verifiedWindow; },
     closeWindow: () => { verifiedWindow = false; },
     advance: ms => { clock += ms; }, busy: () => { lock = false; } };
@@ -172,13 +184,24 @@ async function publishDraft(f, token) {
   const team = 'Affiliate', month = '2026-12';
   const sourceResponse = await f.snapshot(token, team, {}, month);
   assert.equal(sourceResponse.status, 200);
-  const source = await sourceResponse.json();
+  let source = await sourceResponse.json();
   const { prepareRosterSource, sourceDraft, publicationConfiguration } = await import('../js/roster-source.js');
   const { contextFor } = await import('../js/roster-model.js');
   const { generateCandidates } = await import('../js/roster-generator.js');
   const prepared = prepareRosterSource(source, team, month);
   const ctx = contextFor(sourceDraft(prepared, prepared.staff.filter(p => !p.exclusion).map(p => p.id)), team, month);
   const candidate = generateCandidates(ctx, { strategy: 'balanced' }).candidates[0];
+  // The current optimizer may keep every published shift. Seed a known update
+  // independently so this test still verifies both update and insert paths.
+  const sheets = f.rows['04_Schedule_Master'];
+  if (!sheets.some(r => r[6] === team && r[1] === month && r[10] === 'WORKING' &&
+      candidate.cells[r[3] + '|' + r[2]] && candidate.cells[r[3] + '|' + r[2]] !== r[7])) {
+    const row = sheets.find(r => r[6] === team && r[1] === month && r[10] === 'WORKING' &&
+      candidate.cells[r[3] + '|' + r[2]] === r[7]);
+    const replacement = ctx.catalog.find(s => s.kind === 'work' && s.id !== row[7]);
+    row.splice(7, 4, replacement.id, replacement.start, replacement.end, 'WORKING');
+    source = await (await f.snapshot(token, team, {}, month)).json();
+  }
   const configuration = publicationConfiguration(ctx);
   f.props.set('ROSTER_PUBLISH_RULES_AFFILIATE_2026-12', JSON.stringify(configuration));
   return { team, month, configuration, sourceRevision: source.revision, records: ctx.people.flatMap(person => ctx.dates.map(date => ({
@@ -197,6 +220,77 @@ test('signed Apps Script publish denies unverified windows and cross-team or una
   const denied = await send(root);
   assert.equal(denied.status, 409);
   assert.match((await denied.json()).message, /No verified exclusive/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('both legacy writer routes are fenced and idle alone is insufficient to publish', async () => {
+  const f = await fixture({ publishing: true });
+  f.stubLegacyWriters();
+  const upload = { action: 'upload_schedule_csv' }, single = { action: 'update_single_staff_schedule' };
+  assert.equal(f.direct(upload).which, 'csv');
+  assert.equal(f.direct(single).which, 'single');
+  f.props.set('ROSTER_PUBLISH_ENABLED', '1'); f.env.ROSTER_PUBLISH_ENABLED = '1';
+  const token = await f.auth('root-admin'), draft = await publishDraft(f, token);
+  const preview = () => f.send('/roster/v1/publish', { ...draft, action: 'preview' }, { auth: token });
+  const until = f.clock() + 1800000;
+  f.props.set('ROSTER_SCHEDULE_FENCE', JSON.stringify({ team: draft.team, month: draft.month, closedAt: f.clock(), until }));
+  f.props.set('ROSTER_LEAVE_FENCE_URL', 'https://script.google.com/macros/s/leave-fixture/exec');
+  f.props.set('ROSTER_LEAVE_FENCE_TOKEN', 'c'.repeat(64));
+  assert.equal(f.direct(upload).ok, false);
+  assert.equal(f.direct(single).ok, false);
+  assert.equal((await preview()).status, 409);
+  f.advance(600001);
+  assert.equal((await preview()).status, 409);
+  f.leaveProof(({ nonce }) => ({ nonce, idle: true, writeDisabled: true, blockedThrough: until - 1 }));
+  assert.equal((await preview()).status, 409);
+  f.leaveProof(() => ({ nonce: 'old-response', idle: true, writeDisabled: true, blockedThrough: until }));
+  assert.equal((await preview()).status, 409);
+  f.leaveProof(({ nonce }) => ({ nonce, idle: true, writeDisabled: true, blockedThrough: until }));
+  assert.equal((await preview()).status, 200);
+  assert.deepEqual(f.writes, []);
+});
+
+test('Super Admin approves the signed exact roster and its dated cap exceptions', async () => {
+  const f = await fixture({ publishing: true });
+  f.props.set('ROSTER_PUBLISH_ENABLED', '1'); f.env.ROSTER_PUBLISH_ENABLED = '1';
+  f.openWindow();
+  const root = await f.auth('root-admin'), csp = await f.auth();
+  const draft = await publishDraft(f, root);
+  f.props.delete('ROSTER_PUBLISH_RULES_AFFILIATE_2026-12');
+  draft.configuration.demand['old|Tue'] = { maxOff: 0 };
+  for (const day of ['01', '08', '15', '22', '29']) draft.configuration.demand['old|2026-12-' + day] = { maxOff: 3 };
+  const send = (action, fields = {}, auth = root) => f.send('/roster/v1/publish', { ...draft, action, ...fields }, { auth });
+  assert.equal((await send('review', {}, csp)).status, 403);
+  assert.equal((await send('preview')).status, 409);
+  const response = await send('review');
+  assert.equal(response.status, 200, await response.clone().text());
+  const { id, ticket, exceptions } = await response.json();
+  assert.ok(exceptions.offCaps.some(r => r.group === 'old' && r.date === '2026-12-01' && r.before === 0 && r.after === 3));
+  const changed = structuredClone(draft.configuration);
+  changed.demand['old|2026-12-01'].maxOff = 4;
+  assert.equal((await send('approve', { id, ticket, acknowledged: true, configuration: changed })).status, 409);
+  assert.equal((await send('approve', { id, ticket, acknowledged: false })).status, 409);
+  assert.equal((await send('approve', { id, ticket, acknowledged: true })).status, 200);
+  const audit = JSON.parse(f.props.get('ROSTER_PUBLISH_APPROVAL_AFFILIATE_2026-12'));
+  assert.equal(audit.operation, id);
+  assert.deepEqual(audit.exceptions, exceptions);
+  assert.equal((await send('preview', { configuration: changed })).status, 409);
+  assert.equal((await send('preview')).status, 200);
+  assert.deepEqual(f.writes, []);
+});
+
+test('an authorized Super Admin can reconcile a scoped CSP operation without resubmitting it', async () => {
+  const f = await fixture({ publishing: true });
+  f.props.set('ROSTER_PUBLISH_ENABLED', '1'); f.env.ROSTER_PUBLISH_ENABLED = '1';
+  f.openWindow();
+  const root = await f.auth('root-admin'), csp = await f.auth();
+  const id = crypto.randomUUID(), scope = { team: 'CSP', month: '2026-12', id };
+  f.props.set('ROSTER_PUBLISH_RECEIPT', JSON.stringify({ ...scope, actor: 'csp', state: 'uncertain', chunks: 0, counts: {} }));
+  const op = (auth, action, data = scope) => f.send('/roster/v1/publish', { ...data, action }, { auth });
+  assert.equal((await (await op(root, 'status')).json()).canRecover, true);
+  assert.equal((await op(csp, 'recover')).status, 403);
+  assert.equal((await op(root, 'status', { ...scope, month: '2027-01' })).status, 403);
+  assert.equal((await op(root, 'recover')).status, 409, 'unverified journal must not be treated as success');
   assert.deepEqual(f.writes, []);
 });
 
@@ -534,6 +628,8 @@ test('live-shaped browser encrypts draft autosaves, restores after refresh and e
   await signIn(page);
   await page.getByRole('button', { name: 'Open New Draft' }).click();
   const editor = page.frameLocator('#source-editor iframe');
+  await editor.getByText(/Live read-only \/ Publishing disabled/).waitFor();
+  await editor.locator('[data-key="A1|2027-01-03"]').waitFor();
   await editor.getByRole('button', { name: 'Brand groups' }).click();
   await editor.getByLabel('Name', { exact: true }).fill('Shared fixture group');
   await editor.getByRole('button', { name: 'Save group' }).click();
@@ -632,6 +728,7 @@ test('HTTPS-shaped roster editor publishes once through the parent session to th
     f.props.set('ROSTER_PUBLISH_ENABLED', '1'); f.env.ROSTER_PUBLISH_ENABLED = '1';
     f.openWindow();
     await publishDraft(f, await f.auth('root-admin'));
+    f.props.delete('ROSTER_PUBLISH_RULES_AFFILIATE_2026-12');
     browser = await chromium.launch({ headless: true, channel: process.env.PORTAL_TEST_BROWSER || 'chrome' });
     const page = await browser.newPage(), actions = [];
     await page.route('**/*', async route => {
@@ -664,10 +761,14 @@ test('HTTPS-shaped roster editor publishes once through the parent session to th
     await frame.locator('#preview').click();
     await frame.locator('#confirm').click();
     await frame.getByRole('button', { name: 'Review schedule changes' }).click();
+    await frame.getByRole('button', { name: 'Review for Super Admin Approval' }).click();
+    await frame.getByRole('heading', { name: 'Approve exact roster' }).waitFor();
+    assert.deepEqual(f.writes, []);
+    await frame.getByRole('button', { name: 'Approve Exact Roster' }).click();
     await frame.getByLabel('I verified the leave requests').check();
-    await frame.getByRole('button', { name: 'Publish Final Schedule' }).click();
+    await frame.getByRole('button', { name: 'Publish Final Roster' }).click();
     await frame.getByText('Schedule write verified.', { exact: true }).waitFor();
-    assert.deepEqual(actions, ['preview', 'commit']);
+    assert.deepEqual(actions, ['preview', 'review', 'approve', 'preview', 'commit']);
     assert.ok(f.writes.length > 0);
   } finally {
     await browser?.close();

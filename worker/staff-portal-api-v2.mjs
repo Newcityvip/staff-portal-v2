@@ -73,7 +73,9 @@ async function roster(request, env, url, io) {
   const allowed = operation === "login" ? ["login_id", "password"] : operation === "session" ? ["action"] : ["team", "month"];
   if (!allowed.every(k => typeof body[k] === "string")) return error(400);
   if (operation === "publish") {
-    const fields = { preview: ["records", "sourceRevision", "configuration"], commit: ["records", "sourceRevision", "configuration", "id", "ticket", "acknowledged"],
+    const submission = ["records", "sourceRevision", "configuration"];
+    const fields = { review: submission, approve: [...submission, "id", "ticket", "acknowledged"],
+      preview: submission, commit: [...submission, "id", "ticket", "acknowledged"],
       status: ["id"], recover: ["id"] };
     if (!Object.hasOwn(fields, body.action) ||
       Object.keys(body).length !== 3 + fields[body.action].length ||

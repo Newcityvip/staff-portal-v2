@@ -63,8 +63,10 @@ test('protected production backend functions remain byte-identical', () => {
     'rosterAdminRecord', 'rosterColumns', 'rosterSnapshot']);
   const rosterRoute = '      case "roster_v1":\n        return jsonOut(rosterReadV1(body));\n';
   assert.equal(next.get('doPost').split(rosterRoute).length, 2, 'one additive roster dispatch only');
+  const fence = '        if (rosterLegacySchedulePaused()) return jsonOut({ ok: false, message: "Schedule updates are temporarily paused for roster publishing." });\n';
+  assert.equal(next.get('doPost').split(fence).length, 3, 'only the two schedule writer routes may be fenced');
   for (const [name, body] of old) if (!changed.includes(name)) {
-    assert.equal(name === 'doPost' ? next.get(name).replace(rosterRoute, '') : next.get(name), body, name);
+    assert.equal(name === 'doPost' ? next.get(name).replace(rosterRoute, '').replaceAll(fence, '') : next.get(name), body, name);
   }
 });
 test('attendance-first responses skip unrelated work and preserve legacy operations mode', t => {

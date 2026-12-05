@@ -80,7 +80,7 @@ async function fixture({ publishing = false, fault = false, documentStore = true
     UrlFetchApp: { fetch: (url, options) => {
       assert.equal(url, 'https://script.google.com/macros/s/leave-fixture/exec');
       const request = JSON.parse(options.payload);
-      assert.equal(request.action, 'roster_drain');
+      assert.match(request.action, /^roster_publisher_(acquire|status|release)$/);
       const result = leaveProof?.(request) || { idle: true, nonce: request.nonce };
       return { getResponseCode: () => 200, getContentText: () => JSON.stringify(result) };
     } },
@@ -129,6 +129,7 @@ async function fixture({ publishing = false, fault = false, documentStore = true
   }
   return { events, reads, rows, props, env, send, auth, snapshot, direct, signed, writes,
     clock: () => clock, leaveProof: fn => { leaveProof = fn; },
+    releaseFence: () => context.rosterClosePublishingWindow_(),
     stubLegacyWriters() {
       context.uploadScheduleCsv = () => ({ ok: true, which: 'csv' });
       context.updateSingleStaffSchedule = () => ({ ok: true, which: 'single' });
@@ -233,7 +234,7 @@ test('both legacy writer routes are fenced and idle alone is insufficient to pub
   const token = await f.auth('root-admin'), draft = await publishDraft(f, token);
   const preview = () => f.send('/roster/v1/publish', { ...draft, action: 'preview' }, { auth: token });
   const until = f.clock() + 1800000;
-  f.props.set('ROSTER_SCHEDULE_FENCE', JSON.stringify({ team: draft.team, month: draft.month, closedAt: f.clock(), until }));
+  f.props.set('ROSTER_SCHEDULE_FENCE', JSON.stringify({ id: crypto.randomUUID(), team: draft.team, month: draft.month, closedAt: f.clock(), until }));
   f.props.set('ROSTER_LEAVE_FENCE_URL', 'https://script.google.com/macros/s/leave-fixture/exec');
   f.props.set('ROSTER_LEAVE_FENCE_TOKEN', 'c'.repeat(64));
   assert.equal(f.direct(upload).ok, false);
@@ -241,13 +242,66 @@ test('both legacy writer routes are fenced and idle alone is insufficient to pub
   assert.equal((await preview()).status, 409);
   f.advance(600001);
   assert.equal((await preview()).status, 409);
-  f.leaveProof(({ nonce }) => ({ nonce, idle: true, writeDisabled: true, blockedThrough: until - 1 }));
+  f.leaveProof(({ nonce, fenceId }) => ({ nonce, fenceId, idle: true, writeDisabled: true, blockedThrough: until - 1 }));
   assert.equal((await preview()).status, 409);
-  f.leaveProof(() => ({ nonce: 'old-response', idle: true, writeDisabled: true, blockedThrough: until }));
+  f.leaveProof(({ fenceId }) => ({ nonce: 'old-response', fenceId, idle: true, writeDisabled: true, blockedThrough: until }));
   assert.equal((await preview()).status, 409);
-  f.leaveProof(({ nonce }) => ({ nonce, idle: true, writeDisabled: true, blockedThrough: until }));
+  f.leaveProof(({ nonce, fenceId }) => ({ nonce, fenceId, idle: true, writeDisabled: true, blockedThrough: until }));
   assert.equal((await preview()).status, 200);
   assert.deepEqual(f.writes, []);
+});
+
+test('both Apps Script implementations hold the same window through an uncertain publish and expired recovery',
+  { skip: !process.env.LEAVE_WRITER_SOURCE }, async () => {
+  const f = await fixture({ publishing: true, fault: true });
+  const leaveToken = 'c'.repeat(64), ordinaryToken = 'd'.repeat(64);
+  const leave = new Map([['ROSTER_PUBLISH_FENCE_TOKEN', leaveToken], ['LEAVE_WRITE_TOKEN', ordinaryToken],
+    ['LEAVE_WRITE_ENABLED', 'true'], ['ROSTER_WRITE_MODE', 'standalone']]), owner = new Map();
+  const props = map => ({ getProperty: k => map.get(k), setProperty: (k, v) => map.set(k, v) });
+  const script = vm.createContext({
+    Date: class extends Date { static now() { return f.clock(); } },
+    PropertiesService: { getScriptProperties: () => props(leave), getUserProperties: () => props(owner) },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    Utilities: { DigestAlgorithm: { SHA_256: 1 }, Charset: { UTF_8: 1 },
+      computeDigest: (_, value) => [...crypto.createHash('sha256').update(value).digest()] },
+    ContentService: { MimeType: { JSON: 1 }, createTextOutput: data => ({ setMimeType: () => data }) }
+  });
+  vm.runInContext(fs.readFileSync(process.env.LEAVE_WRITER_SOURCE, 'utf8'), script);
+  const call = data => JSON.parse(script.doPost({ postData: { contents: JSON.stringify(data) } }));
+  f.leaveProof(call);
+  f.props.set('ROSTER_PUBLISH_ENABLED', '1'); f.env.ROSTER_PUBLISH_ENABLED = '1';
+  f.props.set('ROSTER_LEAVE_FENCE_URL', 'https://script.google.com/macros/s/leave-fixture/exec');
+  f.props.set('ROSTER_LEAVE_FENCE_TOKEN', leaveToken);
+  const admin = await f.auth('root-admin'), draft = await publishDraft(f, admin);
+  const send = body => f.send('/roster/v1/publish', body, { auth: admin });
+  const scope = { team: draft.team, month: draft.month };
+  const fence = { ...scope, id: crypto.randomUUID(), closedAt: f.clock(), until: f.clock() + 1800000 };
+  f.props.set('ROSTER_SCHEDULE_FENCE', JSON.stringify(fence));
+  const preview = () => send({ ...draft, action: 'preview' });
+  assert.equal((await preview()).status, 409);
+  f.advance(600001);
+  owner.set('GENERAL_IN_FLIGHT', '{}');
+  assert.equal((await preview()).status, 409);
+  owner.delete('GENERAL_IN_FLIGHT');
+  const response = await preview();
+  assert.equal(response.status, 200, await response.clone().text());
+  const { id, ticket } = await response.json();
+  const leaveRestore = () => call({ token: ordinaryToken, action: 'roster_restore', id: 'fixture',
+    staffId: 'fixture', originals: [], expires: f.clock() + 45000 });
+  assert.equal(leaveRestore().error, 'publisher_fenced');
+  assert.equal((await (await send({ ...draft, action: 'commit', id, ticket, acknowledged: true })).json()).state, 'uncertain');
+  assert.equal(f.releaseFence().released, false);
+  f.advance(1200001);
+  assert.equal((await preview()).status, 409);
+  assert.equal(leaveRestore().error, 'publisher_fenced');
+  const recovered = await send({ ...scope, id, action: 'recover' });
+  assert.equal((await recovered.json()).state, 'verified');
+  const writes = f.writes.length;
+  assert.ok(writes > 0);
+  assert.equal(f.releaseFence().released, true);
+  assert.equal(f.releaseFence().released, true);
+  assert.notEqual(leaveRestore().error, 'publisher_fenced');
+  assert.deepEqual(f.writes.length, writes);
 });
 
 test('Super Admin approves the signed exact roster and its dated cap exceptions', async () => {

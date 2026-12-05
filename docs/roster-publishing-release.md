@@ -1,114 +1,126 @@
 # Roster publishing release runbook
 
-## Status
+**Do not enable production publishing yet.** Stage both repositories
+together, clear the remaining roster regression failures, and verify the
+maintenance controls below before production enablement.
 
-Do not enable publishing on production yet. This change adds the reviewed
-approval and Staff Portal fence, but the existing independent Leave writer
-does not provide evidence that its write paths remain closed. Its
-`roster_drain` reply currently includes only `idle` and a nonce. An idle
-reply, a lock, or a checkbox cannot prove that another request will not start.
+Review [Staff Portal PR #13](https://github.com/Newcityvip/staff-portal-v2/pull/13)
+with [Leave Management PR #26](https://github.com/Newcityvip/staff-leave-management-v1/pull/26).
 
-## Writer inventory and release gate
+## Writer inventory
 
-| Writer | Control and limitation |
+| Writer | Control |
 | --- | --- |
-| Staff Portal CSV import and single-staff update | Both existing `doPost` actions deny writes whenever the document fence property exists, including requests to the direct Apps Script URL. The existing handlers are not changed. The first scoped publishing request observes the fence; allow ten minutes from that request for previously admitted work to drain. |
-| Leave Management standalone roster writer | Source inspection found the independent `integrations/roster-writer/Code.gs`, including Sheets API writes for leave dispatch and restore. The mirror is not the writer. No code or setting in that project was changed. Keep the existing Leave queue paused and drained. Its authorized owner still needs to add and verify the narrow proof described below. |
-| Direct Google Sheets editing, alternate deployments, owner-run scripts, scheduled triggers, and external integrations | Inventory these with the spreadsheet owner; revoke edit access for competing principals as applicable, retire alternate schedule writer deployments, and stop and drain any independent jobs. The workbook owner must not edit or run schedule writers during the window. If any writer cannot be fenced and drained, stop. The current repository cannot attest global exclusion. |
+| Staff Portal CSV import and single-staff update | Both existing Apps Script ingress routes, including the direct deployment URL, reject writes while the document fence property exists. The first scoped publish request records when it observed the fence. Wait ten minutes from observation for older requests to drain. |
+| Independent Leave writer | `Newcityvip/staff-leave-management-v1/integrations/roster-writer/Code.gs` writes for Leave approval, cancellation restore, and the pilot. All three write paths check the durable fence under the same lock that grants it. The Leave mirror integration reads Schedule Master and is not this writer. The queue preserves a positively refused dispatch or restore for retry. A lost acknowledgement still follows existing verify-only recovery. |
+| Direct workbook editing, other projects/triggers, alternate deployed versions, service accounts, and external Sheets API clients | Not covered by either fence. Inventory all these with the workbook owner. Restrict competing edit principals as applicable, pause and drain jobs, retire routes that can still write using older code, and verify that no direct owner edits will occur. Stop if exclusion cannot be verified. Leave the existing backup tab untouched. |
 
-The external integration prerequisite is an authenticated extension of the
-existing `roster_drain` reply on the already deployed standalone writer:
+The authenticated writer actions are `roster_publisher_acquire`,
+`roster_publisher_status`, and `roster_publisher_release`. Proof is bound
+to the challenge nonce, exact window UUID and exact deadline. Acquisition
+rejects a competing fence or an unresolved in-flight journal and stores the
+hold before returning proof. The window expiry stops **new Staff Portal
+publishes**; it does not resume Leave writes into a potentially uncertain
+operation. The owner closes the window after verification or a confirmed
+no-write. The close marker blocks new Staff Portal claims before Leave
+is released, and release is idempotent. A released window cannot be
+reopened by a delayed request. The Leave Portal's ordinary pause/resume
+controls cannot release this fence.
 
-```json
-{"idle":true,"nonce":"echoed request nonce","writeDisabled":true,"blockedThrough":1893456000000}
-```
+## Existing regression release gate
 
-`blockedThrough` is an absolute Unix timestamp in milliseconds, not a sample
-value to copy into production. It must be derived from a durable local
-fence, checked under the independent writer's own lock. Every mutation
-branch, including dispatch, restore and any pilot or legacy path, must
-refuse new writes for that period. The drain must reject an unresolved or
-in-flight operation, and the fence must not be removable early by the
-normal Leave workflow. Nonce echo is needed for freshness; it does not
-replace token authentication. Rehearse this against a disposable workbook
-and independently verify both direct ingress paths and triggers. No new
-service, database, or spreadsheet tab is required. Do not fabricate the
-reply or use a plain proxy that only asserts the fields.
+The pre-fence PR #13 commit `c06f9c9e39bd76d94cd861ec128579f8b80635ed`
+reproduces all 12 known failures in an isolated archive. Eight are
+browser timeouts waiting for recovery, allocation, or confirmation UI
+states. One asserts a PM-count gain after a cap adjustment; one stops
+on the manually constructed GY witness validation, before it reaches the
+generator assertions. Two fail on Affiliate shift-transition validation.
+None demonstrates a bypass of the fence, signed approval, or read-back.
+The policy failures nevertheless block release because preview uses the
+same validator family. Resolve them and re-verify the browser workflow
+before enabling production publishing. The assertions are unchanged.
 
-## Deployment with publishing still off
+## Staging and deployment order, with publishing off
 
-1. Record the active Apps Script version, Worker revision, and GitHub Pages
-   commit. Keep the existing deployment URLs, secrets, and team settings.
-   Leave `04_Schedule_Master_BACKUP` untouched.
-2. On staging, compare against the currently deployed Apps Script source.
-   Apply the reviewed `backend/Code.gs` diff (two legacy ingress checks and
-   the publishing action allowlist); do not overwrite unrelated editor
-   changes. Replace `RosterPublish.gs` and `RosterPublishValidator.gs` with
-   the complete files from the reviewed branch. The latter is generated
-   from the latest January rules; do not add the JS source as an Apps Script
-   file. Repeat on the existing production deployment only after release
-   approval, keeping its web app URL. Smoke-test authenticated roster reads
-   and unrelated portal behavior with publishing disabled.
-3. Deploy the reviewed `worker/staff-portal-api-v2.mjs` to the existing
-   Worker only after approval. Preserve `GAS_URL`, the bridge key and origin,
-   existing ingress configuration, and `ROSTER_ENABLED`. Keep
-   `ROSTER_PUBLISH_ENABLED=0`. Do not replace the hardcoded upstream
-   arrangement if the active Worker uses one; apply only the route diff.
-4. Merge the reviewed branch only after approval. GitHub Pages continues to
-   build from `main`. Confirm the expected build SHA and compare published
-   assets; leave `js/roster-live-config.js` at `rosterPublishEnabled = false`.
+1. Record active Apps Script versions, Cloudflare revisions, and the Pages
+   commit. Keep existing deployment URLs, secrets and bindings. Do not
+   modify or delete `04_Schedule_Master_BACKUP`.
+2. Stage the companion Leave worker changes in `src/roster-control.ts`,
+   `src/roster-writeback.ts`, and `src/records.ts` first. Preserve the existing
+   D1 database, calendar, Telegram, cron, mirror and Worker bindings. Then
+   replace **only** the standalone writer `integrations/roster-writer/Code.gs`
+   on the existing writer deployment. Do not replace the mirror project.
+   Keep its existing `ROSTER_WRITE_MODE=standalone`. Set
+   `ROSTER_PUBLISH_FENCE_TOKEN` in the standalone writer's **Script
+   Properties** to a new independent private 64-hex secret, different
+   from `LEAVE_WRITE_TOKEN`. Do not put the secret in source or chat.
+3. On the existing Staff Portal Apps Script deployment, apply the reviewed
+   `backend/Code.gs` diff, then replace `RosterPublish.gs` and
+   `RosterPublishValidator.gs` from the reviewed branch. The validator is
+   generated; do not upload the JS entry point. Set
+   `ROSTER_LEAVE_FENCE_URL` to the verified standalone writer `/exec` URL
+   and `ROSTER_LEAVE_FENCE_TOKEN` to the matching dedicated token in
+   Staff Portal **Document Properties**. Use the existing private settings
+   mechanism. Keep `ROSTER_PUBLISH_ENABLED="0"`.
+4. Apply the reviewed publish-route diff to the existing Staff Portal
+   Worker, preserving its `GAS_URL`, IP trust, signing secret, and all
+   unrelated settings. Keep Worker `ROSTER_PUBLISH_ENABLED=0`. GitHub
+   Pages builds from `main`; keep frontend `rosterPublishEnabled=false`
+   during disabled rollout. Verify legacy behavior and authenticated reads
+   before requesting a separate approval for enablement. No merge or deploy
+   is authorized by this runbook.
+5. Rehearse with a disposable workbook. In Staff Portal V2, run:
+   `LEAVE_WRITER_SOURCE=<absolute path to companion Code.gs> node --test tests/roster-live.test.cjs tests/roster-publish-policy.test.cjs tests/roster-publish.test.cjs`.
+   Set the environment variable using your shell's equivalent syntax.
+   Run the Leave repo tests and type checks too. Test approved leave and
+   cancellation while fenced, client response loss, expired recovery,
+   release and safe resume. Validate the manual controls independently.
 
-## First manual publish after independent approval
+## First manual publish after approval
 
-1. The roster dispatcher reads **Document Properties**, not the Script
-   Properties list. Use the existing private configuration mechanism.
-   Set `ROSTER_PUBLISH_ENABLED` to the string `"0"` until the gates below
-   are satisfied. Preserve unrelated properties. Do not paste any secret
-   into source or chat.
-2. In the Staff Portal's Document Properties, configure
-   `ROSTER_LEAVE_FENCE_URL` as the verified existing standalone Apps Script
-   `/exec` URL and `ROSTER_LEAVE_FENCE_TOKEN` as its existing private
-   64-hex writer token. Then set `ROSTER_SCHEDULE_FENCE` to
-   `{"team":"Affiliate","month":"2027-01","closedAt":<now-ms>,"until":<end-ms>}`
-   using real timestamps, with a maximum one-hour window. Do not write
-   the server's observation property. A fence keeps legacy writes paused even
-   after its publishing deadline; remove it only during safe closeout.
-3. Verify external exclusion and the storage/backup checklist above. Only
-   after these pass and the owner approves enabling: set
-   `ROSTER_PUBLISH_ENABLED="1"` in Document Properties and in Cloudflare,
-   and release the reviewed frontend enablement. Open **Review schedule
-   changes** once to start the local drain timer. Allow ten minutes, then
-   retry the review. The verifier requires at least ten minutes left in the
-   window, including before any write. If there is insufficient time, start
-   a new verified window; do not backdate timestamps or edit receipts.
-4. Recover the exact local draft, confirm the team/month/staff and the
-   manual `Future_Leave_Requests` check, then **Preview > Review schedule
-   changes > Review for Super Admin Approval**. Review all dated exceptions
-   and the exact configuration before **Approve Exact Roster**. The server
-   keeps a compact scoped approval (actor, time, exceptions and digest).
-   A changed source, configuration or roster invalidates it. New approvals
-   expire after 24 hours; preview tickets after five minutes. No manual
-   `ROSTER_PUBLISH_RULES_*` setup is required. The older server-owned
-   configuration format is retained for previously provisioned environments.
-   Dated caps are compared against inherited rules; an older local,
-   date-specific cap is not reconstructed from the final draft.
-5. Verify the preview counts and changed rows. Acknowledge the leave
-   reminder, then manually select **Publish Final Roster** once. A verified
-   receipt alone is success. Save the operation ID. If the response is
-   lost, use **Check Operation Status**, not a fresh submission. If
-   uncertain, keep both fences active and let a Super Admin reconcile.
-6. Compare the receipt counts and staff/date/shift tuples against the
-   complete selected scope in `04_Schedule_Master`. Compare existing
-   leave, prior months, and the other team to the protected baseline.
-   Check overnight and minute-precision time values. After verification,
-   disable publishing, remove the Staff Portal fence, and resume Leave.
+1. Pause Leave schedule sync using its existing UI and wait until the drain
+   reports safe. Account for approved queued leave: never overwrite a
+   pending leave commitment. Maintain the separate manual
+   `Future_Leave_Requests` check. Fence and drain manual/external writers.
+2. Set Staff Portal Document Property `ROSTER_SCHEDULE_FENCE` to
+   `{"id":"<new UUID>","team":"Affiliate","month":"2027-01","closedAt":<now-ms>,"until":<end-ms>}`.
+   Use real timestamps, at most a one-hour window, and an expiry later
+   than the previous window's. Do not set or edit server journal,
+   observation or close-marker properties. Only with approved enablement,
+   set the two publishing flags to `1` and enable the reviewed frontend.
+   Start the drain timer with one **Review schedule changes** request.
+   Retry after ten minutes; at least ten minutes must remain before new
+   writes can start.
+3. Resume the intended local draft. Review the correct team and month,
+   exact dated exceptions, row changes and the full approved configuration.
+   Complete **Review for Super Admin Approval** and **Approve Exact Roster**;
+   no manual `ROSTER_PUBLISH_RULES_*` is needed for the signed approval.
+   Prior server-owned configuration is still supported. Dated caps are
+   compared against inherited rules, not an unrecoverable prior local edit.
+4. Acknowledge the required leave reminder and select **Publish Final Roster**
+   once. Success requires a verified receipt. Save the operation ID.
+   Compare write counts, staff/date/shift, exact overnight start/end times,
+   pre-existing leave, other teams, and historical months in the sheet
+   against the reviewed plan and protected baseline.
+5. If the response is lost, check status and reconcile with Super Admin.
+   Do not resubmit a new write. Leave both fences in place even if the
+   window expires. If recovery is inconclusive, stop and retain journals
+   and before-images; reconcile through the established owner procedure.
+6. After a verified outcome, confirmed no write, or an unused expired
+   window, an Apps Script project owner runs `rosterClosePublishingWindow_`
+   from the **Staff Portal** editor. Require `released:true`; on uncertain
+   reply, retry that same close. Then disable publishing on both sides,
+   remove the Staff Portal fence property, confirm the Leave pause/drain
+   status is safe again, and resume its queue. A queued job whose original
+   schedule changed remains a visible revision conflict for review rather
+   than overwriting the new roster.
 
 ## Rollback
 
-Disable new submissions without discarding operation status or reconciliation
-while a write is uncertain. Keep both fences, the before-image journal, and
-the backup. Reconcile and restore only reviewed rows still matching their
-after-images. Then return the Worker and Apps Script to their recorded
-versions on the same URLs and revert the Pages release. Verify the portal
-and only then remove the fences and resume Leave. Reverting code alone does
-not revert sheet cells.
+Stop new submissions; keep status and recovery reachable while an outcome
+is uncertain. Keep both fences in place and preserve the receipt, raw
+before-images, and existing backup. Only restore reviewed rows that still
+match their after-images. After reconciliation, confirm the coordinated
+close and then restore the previous Apps Script versions on the same URLs,
+Worker revisions, and Pages commit. Verify both systems before reopening
+other writers or resuming Leave. Reverting code does not revert sheet cells.

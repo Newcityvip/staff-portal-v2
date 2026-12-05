@@ -3,15 +3,29 @@ function rosterLegacySchedulePaused() {
   return Boolean(PropertiesService.getDocumentProperties()?.getProperty("ROSTER_SCHEDULE_FENCE"));
 }
 
-function rosterVerifiedPublishingWindow(props, team, month) {
+function rosterLeaveFenceRequest_(props, fence, action) {
+  const now = Date.now(), url = props.getProperty("ROSTER_LEAVE_FENCE_URL"), token = props.getProperty("ROSTER_LEAVE_FENCE_TOKEN");
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url || "") ||
+      !/^[a-f0-9]{64}$/i.test(token || "")) return null;
+  const nonce = Utilities.getUuid(), expires = now + 45000;
+  const response = UrlFetchApp.fetch(url, { method: "post", contentType: "application/json", muteHttpExceptions: true,
+    payload: JSON.stringify({ action, token, nonce, expires, fenceId: fence.id, blockedThrough: fence.until }) });
+  if (response.getResponseCode() !== 200 || Date.now() >= expires) return null;
+  const proof = JSON.parse(response.getContentText());
+  return proof.nonce === nonce && proof.fenceId === fence.id && proof.blockedThrough === fence.until ? proof : null;
+}
+
+function rosterVerifiedPublishingWindow(props, team, month, action) {
   try {
     const now = Date.now(), raw = props.getProperty("ROSTER_SCHEDULE_FENCE");
     const fence = JSON.parse(raw || "null");
-    // Let requests admitted before the local fence drain without locking attendance.
-    if (!fence || fence.team !== team || fence.month !== month ||
+    const recovery = action === "recover";
+    if (!fence || !/^[a-f0-9-]{36}$/i.test(fence.id || "") || fence.team !== team || fence.month !== month ||
       !Number.isSafeInteger(fence.closedAt) || fence.closedAt > now ||
-      !Number.isSafeInteger(fence.until) || fence.until < now + 600000 ||
-      fence.until > fence.closedAt + 3600000) return false;
+      !Number.isSafeInteger(fence.until) || fence.until < fence.closedAt ||
+      !recovery && fence.until < now + 600000 ||
+      fence.until > fence.closedAt + 3600000 ||
+      props.getProperty("ROSTER_SCHEDULE_FENCE_CLOSING") === fence.id) return false;
     const fenceKey = "ROSTER_SCHEDULE_FENCE_OBSERVED";
     const observed = JSON.parse(props.getProperty(fenceKey) || "null");
     if (observed?.raw !== raw) {
@@ -19,21 +33,34 @@ function rosterVerifiedPublishingWindow(props, team, month) {
       return false;
     }
     if (!Number.isSafeInteger(observed.at) || observed.at < fence.closedAt || observed.at > now - 600000) return false;
-    const url = props.getProperty("ROSTER_LEAVE_FENCE_URL");
-    const token = props.getProperty("ROSTER_LEAVE_FENCE_TOKEN");
-    if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url || "") ||
-      !/^[a-f0-9]{64}$/i.test(token || "")) return false;
-    const nonce = Utilities.getUuid();
-    const response = UrlFetchApp.fetch(url, { method: "post", contentType: "application/json", muteHttpExceptions: true,
-      payload: JSON.stringify({ action: "roster_drain", token, nonce, expires: now + 45000 }) });
-    if (response.getResponseCode() !== 200 || Date.now() >= now + 45000 ||
-        props.getProperty("ROSTER_SCHEDULE_FENCE") !== raw) return false;
-    const proof = JSON.parse(response.getContentText());
-    // Idle alone is the legacy response; it is not evidence of a durable writer fence.
-    return proof.nonce === nonce && proof.idle === true && proof.writeDisabled === true &&
-      Number.isSafeInteger(proof.blockedThrough) && proof.blockedThrough >= fence.until &&
-      Date.now() + 600000 <= fence.until;
+    const proof = rosterLeaveFenceRequest_(props, fence,
+      ["preview", "review"].includes(action) ? "roster_publisher_acquire" : "roster_publisher_status");
+    return proof?.idle === true && proof.writeDisabled === true &&
+      props.getProperty("ROSTER_SCHEDULE_FENCE") === raw &&
+      props.getProperty("ROSTER_SCHEDULE_FENCE_CLOSING") !== fence.id &&
+      (recovery || Date.now() + 600000 <= fence.until);
   } catch (_) { return false; }
+}
+
+// Owner-only editor operation. Leave payloads and secrets never enter the result.
+function rosterClosePublishingWindow_() {
+  const props = PropertiesService.getDocumentProperties();
+  const lock = LockService.getScriptLock();
+  if (!props || !lock.tryLock(50)) return { released: false, reason: "busy" };
+  let raw, fence;
+  try {
+    raw = props.getProperty("ROSTER_SCHEDULE_FENCE");
+    fence = JSON.parse(raw || "null");
+    const receipt = JSON.parse(props.getProperty("ROSTER_PUBLISH_RECEIPT") || "null");
+    if (!fence || !/^[a-f0-9-]{36}$/i.test(fence.id || "") || !Number.isSafeInteger(fence.until) ||
+      receipt && !["verified", "not-written"].includes(receipt.state)) return { released: false, reason: "missing fence or unresolved receipt" };
+    props.setProperty("ROSTER_SCHEDULE_FENCE_CLOSING", fence.id);
+  } catch (_) { return { released: false, reason: "invalid configuration" }; }
+  finally { lock.releaseLock(); }
+  try {
+    const proof = rosterLeaveFenceRequest_(props, fence, "roster_publisher_release");
+    return { released: proof?.released === true && props.getProperty("ROSTER_SCHEDULE_FENCE") === raw };
+  } catch (_) { return { released: false, reason: "writer confirmation unavailable" }; }
 }
 
 function rosterPublishRequest(props, admin, secret, data) {
@@ -61,6 +88,7 @@ function rosterPublishRequest(props, admin, secret, data) {
   if (action === "recover" && (admin.role !== "SUPER_ADMIN" || known?.id !== data.id || !recoverable(known))) {
     return error(403, "Recovery is not authorized.");
   }
+  const admittedFence = props.getProperty("ROSTER_SCHEDULE_FENCE") || "";
   if (!rosterVerifiedPublishingWindow(props, team, month, action)) return error(409, "No verified exclusive publishing window.");
 
   const approvalKey = "ROSTER_PUBLISH_APPROVAL_" + team.toUpperCase() + "_" + month;
@@ -85,14 +113,14 @@ function rosterPublishRequest(props, admin, secret, data) {
     if (draft.conflicts.length) return { status: 409, body: { ok: false, message: "Mandatory roster conflicts remain.", conflicts: draft.conflicts } };
     if (action === "review") {
       const id = Utilities.getUuid(), until = Date.now() + 300000;
-      const ticket = until + "." + digest(["approve", admin.id, id, until, approvalDigest(), draft.targets]);
+      const ticket = until + "." + digest(["approve", admin.id, id, until, admittedFence, approvalDigest(), draft.targets]);
       return rosterReply(200, { id, ticket, counts: draft.counts, exceptions: draft.exceptions,
         changes: draft.changed.map(change => ({ before: change.before && { code: change.before[0] },
           after: { staff_id: change.id, schedule_date: change.date, shift_code: change.shift } })) });
     }
     const stamp = /^(\d{13})\.([a-f0-9]{64})$/.exec(data.ticket || "");
     if (data.acknowledged !== true || !stamp || +stamp[1] <= Date.now() || +stamp[1] > Date.now() + 300000 ||
-      !rosterEqual(stamp[2], digest(["approve", admin.id, data.id, +stamp[1], approvalDigest(), draft.targets]))) {
+      !rosterEqual(stamp[2], digest(["approve", admin.id, data.id, +stamp[1], admittedFence, approvalDigest(), draft.targets]))) {
       return error(409, "Approval review expired or changed. Review again.");
     }
     const record = { digest: approvalDigest(), actor: admin.id, operation: data.id, approvedAt: Date.now(),
@@ -106,7 +134,7 @@ function rosterPublishRequest(props, admin, secret, data) {
     try { draft = review(); } catch (e) { return error(409, e.message); }
     if (draft.conflicts.length) return { status: 409, body: { ok: false, message: "Mandatory roster conflicts remain.", conflicts: draft.conflicts } };
     const id = Utilities.getUuid(), until = Date.now() + 300000;
-    const ticket = until + "." + digest([admin.id, team, month, id, until, data.sourceRevision, data.configuration, data.records, draft.targets]);
+    const ticket = until + "." + digest([admin.id, team, month, id, until, admittedFence, data.sourceRevision, data.configuration, data.records, draft.targets]);
     return rosterReply(200, { id, ticket, counts: draft.counts, changes: draft.changed.map(change => ({
       before: change.before && { code: change.before[0] },
       after: { staff_id: change.id, schedule_date: change.date, shift_code: change.shift }
@@ -119,6 +147,8 @@ function rosterPublishRequest(props, admin, secret, data) {
     if (!lock.tryLock(50)) return false;
     try {
       const current = readReceipt();
+      if ((props.getProperty("ROSTER_SCHEDULE_FENCE") || "") !== admittedFence ||
+        admittedFence && props.getProperty("ROSTER_SCHEDULE_FENCE_CLOSING") === JSON.parse(admittedFence).id) return false;
       if (action === "recover") {
         if (current?.id !== data.id || !recoverable(current)) return false;
       } else if (+ticket[1] <= Date.now() ||
@@ -151,7 +181,7 @@ function rosterPublishRequest(props, admin, secret, data) {
   let draft;
   try { draft = review(); } catch (e) { return error(409, e.message); }
   if (draft.conflicts.length || !rosterEqual(ticket[2], digest([admin.id, team, month, data.id, +ticket[1],
-    data.sourceRevision, data.configuration, data.records, draft.targets]))) return error(409, "The reviewed schedule changed. Review again.");
+    admittedFence, data.sourceRevision, data.configuration, data.records, draft.targets]))) return error(409, "The reviewed schedule changed. Review again.");
 
   const beforeImages = JSON.stringify(draft.targets).replace(/[^\x20-\x7e]/g, c => "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4));
   if (beforeImages.length > 180000) return error(409, "The change set exceeds the safe journal size.");

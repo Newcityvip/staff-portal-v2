@@ -1,5 +1,9 @@
 # Direct roster publishing in Staff Portal V2
 
+For the production publishing integration branch, use the
+[current release runbook](roster-publishing-release.md). The original
+prototype notes below describe the earlier always-denied verifier.
+
 ## Review status
 
 This replaces the proposed OAuth/staging Sheets adapter route for deployment.

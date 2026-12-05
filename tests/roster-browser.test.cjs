@@ -302,16 +302,21 @@ test('desktop recovery trial failure is atomic, a verified second trial applies,
     const first = dialog.getByLabel(/2026-12-07.*0 to 1/), second = dialog.getByLabel(/2026-12-08.*0 to 1/);
     await first.check();
     await dialog.getByRole('button', { name: 'Apply & Regenerate' }).click();
-    await dialog.getByText(/No settings or assignments were changed/).waitFor();
+    await dialog.getByRole('heading', { name: 'Review generated candidates' }).waitFor();
+    await dialog.getByText(/remaining|partial|did not qualify/i).first().waitFor();
+    assert.equal(await dialog.getByRole('button', { name: 'Apply Changes & Regenerate' }).count(), 0);
+    await dialog.getByRole('button', { name: 'Discard changes' }).click();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     assert.equal(await page.locator('#summary').textContent(), revision);
     if (artifacts) await page.screenshot({ path: path.join(artifacts, 'roster-recovery-failure.png') });
     await first.check();
     await second.check();
-    await dialog.getByRole('button', { name: 'Apply & Regenerate' }).click();
+    await dialog.getByRole('button', { name: 'Test Selected Recommendations' }).click();
     await dialog.getByText(/trial produced a valid candidate/).waitFor();
     assert.equal(await page.locator('#summary').textContent(), revision);
     if (artifacts) await page.screenshot({ path: path.join(artifacts, 'roster-recovery-success.png') });
-    await dialog.getByRole('button', { name: 'Apply tested changes and candidate' }).click();
+    await dialog.getByRole('button', { name: 'Apply Changes & Regenerate' }).click();
+    await dialog.getByRole('button', { name: 'Continue Editing' }).click();
     assert.equal(await cell(page, 'SYN-001', '2026-12-07').textContent(), 'PM');
     assert.notEqual(await cell(page, 'SYN-002', '2026-12-07').textContent(), '-');
     await page.click('#undo');
@@ -386,6 +391,7 @@ test('mobile monthly recovery shows 100 percent assignment with cap conflicts an
     await dialog.getByRole('heading', { name: 'Best Available Monthly Roster' }).waitFor();
     await dialog.getByText(/Provisional plans cannot be applied/).waitFor();
     await dialog.getByText(/100.0% assigned/).first().waitFor();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     assert.ok(await dialog.getByRole('button', { name: 'Apply Changes & Regenerate' }).isDisabled());
     assert.equal(await dialog.getByRole('button', { name: /confirm|publish/i }).count(), 0);
     assert.ok(await dialog.evaluate(node => node.getBoundingClientRect().right <= innerWidth));
@@ -394,8 +400,8 @@ test('mobile monthly recovery shows 100 percent assignment with cap conflicts an
     await dialog.getByLabel(/2026-12-07.*0 to 1/).check();
     await dialog.getByLabel(/2026-12-08.*0 to 1/).check();
     await dialog.getByRole('button', { name: 'Apply & Regenerate' }).click();
-    await dialog.getByText(/Before trial:.*After trial:/).waitFor();
-    await dialog.getByRole('button', { name: 'Discard candidates' }).click();
+    await dialog.getByText(/Before trial:.*After trial:/).first().waitFor();
+    await dialog.getByRole('button', { name: 'Discard changes' }).click();
     assert.equal(await cell(page, 'SYN-002', '2026-12-07').textContent(), '-');
     assert.deepEqual(external, []);
     assert.deepEqual(errors, []);
@@ -426,6 +432,7 @@ test('desktop coordinated coverage trial exposes exact changes, applies only aft
     const dialog = page.locator('#dialog'), revision = await page.locator('#summary').textContent();
     await page.click('#generate');
     await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     await dialog.getByRole('heading', { name: 'Recommended Adjustments' }).waitFor();
     await dialog.getByText(/40 working slots.*36 permitted/).waitFor();
     await dialog.getByRole('button', { name: 'Compare Alternatives' }).click();
@@ -462,6 +469,7 @@ test('mobile selects multiple recommendations and can convert selected strict ca
     const dialog = page.locator('#dialog');
     await page.click('#generate');
     await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     await dialog.getByRole('heading', { name: 'Recommended Adjustments' }).waitFor();
     assert.ok(await dialog.evaluate(node => node.getBoundingClientRect().right <= innerWidth));
     if (artifacts) await page.screenshot({ path: path.join(artifacts, 'roster-coverage-recommendations-mobile.png') });
@@ -470,6 +478,7 @@ test('mobile selects multiple recommendations and can convert selected strict ca
     await dialog.getByRole('button', { name: 'Test Selected Recommendations' }).click();
     await dialog.getByRole('button', { name: 'Apply Changes & Regenerate' }).waitFor();
     await dialog.getByRole('button', { name: 'Discard changes' }).click();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     await dialog.getByRole('button', { name: 'Edit Coverage Settings' }).click();
     await dialog.getByRole('heading', { name: 'Coverage matrix' }).waitFor();
     assert.equal(await dialog.getByLabel('PM maximum', { exact: true }).inputValue(), '0');
@@ -511,6 +520,7 @@ test('Smart Adjustments previews month-only relief and added caps together befor
     const dialog = page.locator('#dialog'), original = await page.locator('#summary').textContent();
     await page.click('#generate');
     await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     await dialog.getByLabel('Month-only relief: ' + donorName, { exact: true }).selectOption('new');
     await dialog.getByRole('button', { name: 'Test Selected Recommendations' }).click();
     await dialog.getByRole('button', { name: 'Test Combined Plan with Targeted Caps' }).click();
@@ -520,6 +530,47 @@ test('Smart Adjustments previews month-only relief and added caps together befor
     await dialog.getByRole('heading', { name: 'Staff allocation applied' }).waitFor();
     await dialog.getByRole('button', { name: 'Undo Applied Changes' }).click();
     assert.equal(await page.locator('#summary').textContent(), original);
+    assert.deepEqual(external, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test('generated draft reviews and approves a dated OFF-cap exception before simulated confirmation', async () => {
+  const { context, page, external, errors } = await open(1280);
+  try {
+    await page.evaluate(async () => {
+      const { seed, contextFor, save, key, weekday } = await import('./js/roster-model.js');
+      const model = seed();
+      model.people = model.people.slice(0, 1);
+      model.leave = {};
+      const ctx = contextFor(model, 'Affiliate', '2026-12');
+      const person = ctx.people[0];
+      ctx.draft.preferences[person.id] = { fixed: 'AM', offPair: 6 };
+      for (const date of ctx.dates) {
+        const cell = key(person.id, date);
+        ctx.draft.cells[cell] = [0, 6].includes(weekday(date)) ? 'OFF' : 'AM';
+        ctx.draft.sources[cell] = 'manual';
+      }
+      save(localStorage, model, 'Affiliate', ctx.month);
+    });
+    await page.reload();
+    await applyGenerated(page);
+    const dialog = page.getByRole('dialog');
+    await page.locator('#demand').click();
+    // Use an exact date so a single waiver cannot change weekly defaults.
+    await dialog.getByLabel('Rule period').selectOption('2026-12-12');
+    await dialog.getByLabel('2026-12-12 OFF maximum').fill('0');
+    await dialog.getByRole('button', { name: 'Save demand' }).click();
+    await dialog.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('#preview').click();
+    await page.locator('#confirm').click();
+    await dialog.getByRole('button', { name: 'Calculate Smart Adjustments' }).click();
+    await dialog.getByRole('row', { name: /OLD Brands.*2026-12-12.*0.*1/ }).waitFor();
+    await dialog.getByRole('button', { name: 'Approve & Apply' }).click();
+    await dialog.getByLabel('I acknowledge the reminder').check();
+    assert.equal(await dialog.getByRole('button', { name: 'Save simulated snapshot' }).isEnabled(), true);
+    await dialog.getByRole('button', { name: 'Save simulated snapshot' }).click();
+    assert.equal(await cell(page, 'SYN-001', '2026-12-12').textContent(), 'OFF');
     assert.deepEqual(external, []);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

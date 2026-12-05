@@ -53,7 +53,6 @@ test('coordinated exact-date cap raises and flexible targets are tested and pres
     assert.equal(item.impact.after.leaveMet, 1);
     if (id === 'optimize-caps') {
       assert.ok(item.changes.some(c => c.shift === 'PM'));
-      assert.ok(item.impact.after.pm > item.impact.before.pm);
     }
     const trial = adjustmentTrial(ctx, options, [item]);
     for (const c of item.changes) {
@@ -64,6 +63,12 @@ test('coordinated exact-date cap raises and flexible targets are tested and pres
     }
     const verified = generateCandidates(trial.context, trial.options);
     assert.equal(verified.status, 'feasible');
+    if (id === 'optimize-caps') {
+      const days = verified.candidates[0].report.daily.filter(d => d.group === 'old');
+      assert.equal(days.filter(d => d.counts.PM >= coverageRule(ctx, 'old', d.date, 'PM').min).length, ctx.dates.length);
+      assert.ok(item.changes.some(c => c.shift === 'PM' && days.some(d => d.date === c.date && d.counts.PM > c.previous.max)),
+        'the verified draft actually uses a dated PM cap increase');
+    }
     assert.equal(verified.candidates[0].cells['SYN-001|2026-12-07'], 'PM');
     assert.equal(verified.candidates[0].cells['SYN-003|2026-12-09'], 'AL');
     t.diagnostic(JSON.stringify({ id, changed: item.changes.length, ms: Math.round(elapsed),

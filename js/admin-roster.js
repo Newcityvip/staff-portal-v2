@@ -941,7 +941,7 @@ function confirmDialog() {
     notify("Simulated snapshot created. Save draft to keep it in this browser.");
   }, { disabled: "" });
   acknowledgement.onchange = () => { accept.disabled = !acknowledgement.checked || Boolean(issues.errors.length); };
-  openDialog("Simulated final confirmation", [
+  openDialog(publishLive && !hasRelief ? "Final roster confirmation" : "Simulated final confirmation", [
     make("p", publishFixture ? "This can publish to the local fixture only. No production writes." :
       publishLive ? "Review the exact schedule changes before publishing." : "Production publishing is unavailable in prototype mode."),
     make("p", "Please check the Future_Leave_Requests tab in the Staff Schedule & Leave Management spreadsheet and ensure all approved leave requests for the selected month are included in the roster."),
@@ -951,7 +951,7 @@ function confirmDialog() {
     row(label("I acknowledge the reminder", acknowledgement)),
     ...(issues.warnings.some(issue => issue.type === "boundary")
       ? [make("p", "Month-boundary data is incomplete. OFF is provisional where adjacent dates are unknown; no adjacent schedule will be written.", { class: "warning" })] : []),
-    row(accept),
+    ...(!publishLive ? [row(accept)] : []),
     ...(issues.warnings.length ? [(() => {
       const warnings = make("details", "", { class: "diagnostic-list" });
       warnings.append(make("summary", "Review " + issues.warnings.length + " non-blocking warnings"), validationSummary(issues, false));
@@ -963,7 +963,7 @@ function confirmDialog() {
 async function publishRosterDialog(revision) {
   if (!(publishFixture || publishLive) || revision !== history.current || Object.keys(current.draft.relief || {}).length) return;
   const scope = { team, month };
-  const status = make("p", "Validating fixture draft...", { role: "status" });
+  const status = make("p", publishLive ? "Validating reviewed roster..." : "Validating fixture draft...", { role: "status" });
   const request = async body => {
     if (publishLive) return new Promise((resolve, reject) => {
       const channel = new MessageChannel();
@@ -992,8 +992,43 @@ async function publishRosterDialog(revision) {
     const result = await request({ action: "preview", ...reviewed });
     if (!stillOpen()) return;
     if (!result.ok) {
-      status.textContent = result.message;
+      status.textContent = result.message || "Publishing is unavailable. Check the release flags and verified write window.";
       status.after(...(result.conflicts || []).map(conflict => make("p", conflict)));
+      if (publishLive && result.message?.includes("requires Super Admin approval")) {
+        const start = button("Review for Super Admin Approval", async () => {
+          start.disabled = true;
+          try {
+            const review = await request({ action: "review", ...reviewed });
+            if (!stillOpen()) return;
+            if (!review.ok) {
+              status.textContent = review.message || "Review is unavailable.";
+              status.after(...(review.conflicts || []).map(conflict => make("p", conflict)));
+              return;
+            }
+            const { counts, exceptions } = review;
+            const details = make("details");
+            details.append(make("summary", "Exact configuration to approve"), make("pre", JSON.stringify(reviewed.configuration, null, 2)));
+            const confirm = button("Approve Exact Roster", async () => {
+              if (!stillOpen() || confirm.disabled) return;
+              confirm.disabled = true;
+              try {
+                const approved = await request({ action: "approve", ...reviewed, id: review.id, ticket: review.ticket, acknowledged: true });
+                if (!stillOpen()) return;
+                if (approved.approved === true) return publishRosterDialog(revision);
+                status.textContent = approved.message || "Approval could not be verified. Review again.";
+              } catch { if (stillOpen()) status.textContent = "Approval outcome unknown. Reopen the review to check."; }
+            }, { class: "primary" });
+            openDialog("Approve exact roster", [status, make("p", counts.new + " new / " + counts.updated + " updated / " + counts.unchanged + " unchanged."),
+              ...(exceptions.offCaps.length ? [reportTable(["Group", "Date", "Inherited OFF cap", "Reviewed OFF cap"],
+                exceptions.offCaps.map(r => [r.group, r.date, r.before ?? "None", r.after ?? "None"]))] : []),
+              ...(exceptions.opening.length ? [reportTable(["Staff ID", "Opening week start", "Opening week end"],
+                exceptions.opening.map(r => [r.staffId, r.weekStart, r.weekEnd]))] : []),
+              details, row(confirm, button("Back", confirmDialog))]);
+          } catch { if (stillOpen()) status.textContent = "Approval review unavailable. Try again."; }
+          finally { start.disabled = false; }
+        });
+        status.after(start);
+      }
       return;
     }
     const acknowledgement = input("checkbox", "");
@@ -1029,7 +1064,7 @@ async function publishRosterDialog(revision) {
     };
     const check = button("Check Operation Status", () => inspect({ action: "status" }, "Status unavailable. Do not resubmit."));
     const recovery = button("Reconcile Uncertain Write", () => inspect({ action: "recover" }, "Reconciliation unavailable. Keep publishing paused."));
-    const confirm = button("Publish Final Schedule", async () => {
+    const confirm = button(publishLive ? "Publish Final Roster" : "Publish Final Schedule", async () => {
       if (!stillOpen() || !acknowledgement.checked || confirm.disabled) return;
       confirm.disabled = acknowledgement.disabled = true;
       check.hidden = false;

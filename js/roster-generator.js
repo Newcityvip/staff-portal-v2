@@ -14,6 +14,7 @@ export function interval(date, shift) {
   return [base + start, base + end + (end <= start ? 1440 : 0)];
 }
 const lookup = catalog => new Map(catalog.map(shift => [shift.id, shift]));
+const affiliateTransitions = [["AM", "AM1"], ["AM1", "PM1"], ["PM1", "PM"]];
 const historySize = rules => Math.max(7, rules.maxRun, Math.ceil(rules.rest / 24) + 2);
 function initialState(context, person, edges, rules) {
   const date = context.dates[0], catalog = lookup(context.previousCatalog);
@@ -28,7 +29,7 @@ function initialState(context, person, edges, rules) {
     if (shift?.kind === "work") state.end = interval(prior, shift)[1];
     if (edges) {
       state.pairRun = shift?.kind === "off" ? state.pairRun + 1 : 0;
-      if (!shift || state.pairRun >= 2) { if (!rules.strictContinuity || !shift) state.cycleShift = ""; state.changed = false; }
+      if (!shift || state.pairRun >= 2) { state.cycleShift = ""; state.changed = false; }
       if (shift?.kind === "work") {
         state.changed ||= Boolean(state.cycleShift && state.cycleShift !== shift.id);
         state.cycleShift = shift.id;
@@ -58,7 +59,7 @@ function advance(state, date, shift, rules) {
     if (++next.run > rules.maxRun) problems.push("Too many consecutive workdays");
     if (rules.restrictRotation && state.monthShift && state.monthShift !== shift.id) problems.push("Shift rotation is restricted");
     next.lastShift = shift.id;
-    next.monthShift = shift.id;
+    next.monthShift = state.monthShift || shift.id;
     next.mix = { ...state.mix, [shift.id]: (state.mix[shift.id] || 0) + 1 };
     next.end = end;
     next.work++;
@@ -77,19 +78,28 @@ function advance(state, date, shift, rules) {
       next.carryOff = false;
     }
     if (shift && weekOf(date) !== rules.historicalConflictWeek) next.phases &= phasesFor(date, shift.kind === "off");
-    if (shift?.kind === "work" && state.cycleShift && shift.id !== state.cycleShift) {
-      const adjacent = rules.transitions.some(([a, b]) => a === state.cycleShift && b === shift.id || b === state.cycleShift && a === shift.id);
+    const reference = state.cycleShift || (rules.strictContinuity ? state.monthShift : "");
+    if (shift?.kind === "work" && reference && shift.id !== reference) {
+      const adjacent = rules.transitions.some(([a, b]) => a === reference && b === shift.id || b === reference && a === shift.id);
       const week = weekOf(date) + (offset === 6 ? 1 : 0);
       const onEve = (rules.eveMasks?.get(week) ?? allPairs) &
         (offset === 6 ? (rules.weekMasks?.get(week) ?? allPairs) & (1 << 1) : next.phases & endingPhase(date));
-      if (!adjacent || !onEve || state.changed || rules.strictContinuity && state.pairRun >= 2) problems.push("Shift transition is not allowed before an OFF pair");
-      else if (offset === 6) next.carryOff = true;
-      else next.phases = onEve;
+      const awayFromPrimary = rules.strictContinuity && state.monthShift &&
+        (state.pairRun >= 2 || reference !== state.monthShift);
+      if (!adjacent || !onEve || state.changed || awayFromPrimary) {
+        problems.push("Shift transition is not allowed before an OFF pair");
+      } else {
+        if (offset === 6) next.carryOff = true;
+        else next.phases = onEve;
+        // An eve adjustment in a cycle that started last month does not set
+        // the new month's primary before its first regular working shift.
+        if (rules.strictContinuity && !state.monthShift) next.monthShift = "";
+      }
       next.changed = true;
     }
     if (!next.phases && (!offset || state.phases)) problems.push("Exactly two consecutive regular OFF days are required per Monday-Sunday week");
     next.pairRun = shift?.kind === "off" ? state.pairRun + 1 : 0;
-    if (next.pairRun >= 2) { if (!rules.strictContinuity) next.cycleShift = ""; next.changed = false; }
+    if (next.pairRun >= 2) { next.cycleShift = ""; next.changed = false; }
     else if (shift?.kind === "work") next.cycleShift = shift.id;
     else if (!shift) next.cycleShift = "";
   } else {
@@ -102,7 +112,10 @@ function advance(state, date, shift, rules) {
 }
 function rulesFor(context, person, edges, keepAssigned = false) {
   const rules = staffRules(context, person.id), paired = pairedPolicy(context);
-  return { ...rules, paired, strictContinuity: context.team === "Affiliate", transitions: context.team === "Affiliate" ? [["AM", "AM1"], ["AM1", "PM1"], ["PM1", "PM"]] : context.transitions || [],
+  const transitions = context.transitions || [];
+  return { ...rules, paired, strictContinuity: context.team === "Affiliate",
+    transitions: context.team === "Affiliate" ? affiliateTransitions.filter(([a, b]) =>
+      transitions.some(([x, y]) => x === a && y === b || x === b && y === a)) : transitions,
     ...(paired ? { maxRun: Number.isInteger(rules.maxRun) && rules.maxRun > 0 ? Math.min(6, rules.maxRun) : 6,
       rest: Number.isFinite(rules.rest) ? Math.max(11, rules.rest) : 11,
       weekMasks: weekMasks(context, person, edges, keepAssigned), nextCatalog: context.nextCatalog || context.catalog } : {}) };
@@ -211,7 +224,8 @@ function nextProblems(state, edges, rules) {
   // Future blanks are existential checks, not assignments. Do not invent leave.
   const complete = (i, prior) => {
     if (i === rows.length) return true;
-    const sig = [i, prior.phases, prior.run, prior.end, prior.cycleShift, prior.pairRun, prior.changed, prior.carryOff].join("|");
+    const sig = [i, prior.phases, prior.run, prior.end, prior.cycleShift, prior.pairRun, prior.changed, prior.carryOff,
+      prior.monthShift].join("|");
     if (seen.has(sig)) return false;
     seen.add(sig);
     const { date, shift } = rows[i];
@@ -222,7 +236,8 @@ function nextProblems(state, edges, rules) {
     }
     return false;
   };
-  return complete(0, state) ? [] : [failure || { date: rows[0].date, problems: ["No legal calendar-week boundary completion"] }];
+  return complete(0, { ...state, monthShift: "" }) ? [] :
+    [failure || { date: rows[0].date, problems: ["No legal calendar-week boundary completion"] }];
 }
 
 export function validate(context, cells = context.draft.cells, scope = {}) {
@@ -688,7 +703,7 @@ function generateMonthly(context, options, progress, check = diagnose(context, o
     for (const { id, group } of context.people.filter(person => scopePeople.includes(person.id))) for (const date of context.dates) {
       const k = key(id, date);
       const code = options.witness[k];
-      if (code === cells[k] || (options.keepAssigned && cells[k])) continue;
+      if (code === cells[k] || cells[k] && (options.keepAssigned || context.draft.sources?.[k] === "manual")) continue;
       if (shifts.get(code)?.kind === "work" && !coverageRule(context, group, date, code).enabled) allowed = false;
       cells[k] = code;
     }
@@ -898,7 +913,8 @@ export function generate(context, { group = "", people: staffIds, keepAssigned =
         const k = key(person.id, date), saved = context.draft.cells[k], pref = preferences[n];
         const leave = context.leave[k], locked = isLocked(context, person.id, date);
         const outside = !selected.has(person.id);
-        const choices = outside ? [catalog.get(saved)] : leave ? [catalog.get(leave)] : locked || (keepAssigned && saved) ?
+        const choices = outside ? [catalog.get(saved)] : leave ? [catalog.get(leave)] :
+          locked || saved && (keepAssigned || context.draft.sources?.[k] === "manual") ?
           [catalog.get(saved) || (heldBlank(context, k) ? blankHoldShift : null)] :
           [off, ...shifts.filter((s, i) => settings[i].enabled && eligible(pref, s))];
         return { n, k, outside, credit: credited[index].includes(person), choices: choices.filter(s => outside || s && eligible(pref, s)).map(shift => ({

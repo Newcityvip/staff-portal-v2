@@ -1,4 +1,4 @@
-import { dateAt, dayIndex, heldBlank, key, optionalLimit, protectedNonWork, totals, weekday, weekdays } from "./roster-model.js";
+import { dateAt, dayIndex, heldBlank, key, operationalLimit, optionalLimit, protectedNonWork, totals, weekday, weekdays } from "./roster-model.js";
 import { alignment, allPairs, boundary, calendarWeeks, demandRule, monday, offCapacity, phasesFor } from "./roster-weekly.js";
 
 export const priorities = ["Low", "Normal", "High", "Highest"];
@@ -15,8 +15,11 @@ export function validCoverage({ min, target, max, priority, enabled }) {
 }
 export function coverageRule(context, group, date, shift) {
   const rules = context.draft.coverage;
-  return asCoverage(rules[coverageKey(group, date, shift)] ??
+  const rule = asCoverage(rules[coverageKey(group, date, shift)] ??
     rules[coverageKey(group, weekdays[weekday(date)], shift)] ?? rules[coverageKey(group, "*", shift)]);
+  if (!rule.enabled || !validCoverage(rule)) return rule;
+  return { ...rule, min: operationalLimit(context, group, date, shift, "min", rule.min),
+    max: operationalLimit(context, group, date, shift, "max", rule.max) };
 }
 
 export function staffRules(context, id) {

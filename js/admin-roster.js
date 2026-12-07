@@ -1,4 +1,6 @@
 import { adjustmentPlan } from "./roster-smart-fixes.js";
+import { applyRequirementSelection, disabledAssignments, exceptionLabels, exceptionShifts, operationalAudit,
+  reliefOptions, requirementOptions, reviewRelief } from "./roster-operational-adjustments.js";
 import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAssignments, contextFor,
   createHistory, datesFor, draftFor, groupOf, importedLeave, isLocked, isManualLock, key, overrideApprovedLeave, previousPattern,
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
@@ -104,6 +106,12 @@ const fill = (id, pairs, value) => {
   select.value = pairs.some(([id]) => id === value) ? value : pairs[0]?.[0] || "";
 };
 const groupPairs = context => [...context.groups.map(g => [g.id, g.name]), ["unassigned", "Unassigned"]];
+const groupLabel = (context, id) => id && (groupPairs(context).find(([value]) => value === id)?.[1] || "Unknown group");
+const editorValidation = context => {
+  const issues = validate(context);
+  if (Object.keys(context.draft.operationalExceptions || {}).length) issues.errors.push(...disabledAssignments(context));
+  return issues;
+};
 const exportRecord = () => $("source").value === "draft" ? snapshot(current) : history.current.snapshots[Number($("source").value)];
 const updateExportGroups = () => {
   const source = $("source").value;
@@ -350,7 +358,7 @@ function render() {
     item.append(make("b", shift.id), document.createTextNode(" " + timeLabel(shift)));
     return item;
   }));
-  const issues = validate(current);
+  const issues = editorValidation(current);
   const report = coverageReport(current, current.draft.cells);
   renderGrid(report);
   updateSelection();
@@ -364,6 +372,8 @@ function render() {
   confirmationStatus.hidden = !preview && !issues.errors.length;
   confirmationStatus.textContent = issues.errors.length ? (finalCsvMode ? "CSV export" : "Publishing") + " blocked: " + issues.errors.length + " validation issues." :
     issues.warnings.length ? issues.warnings.length + " warnings to review. No blocking issues." : "No blocking issues.";
+  const exceptionCount = Object.keys(current.draft.operationalExceptions || {}).length;
+  if (exceptionCount) confirmationStatus.textContent += ` ${exceptionCount} recorded coverage exceptions. Review in confirmation.`;
   const blanks = issues.errors.filter(item => item.type === "missing").length;
   $("validation-title").textContent = "Monthly validation / " + (issues.errors.length - blanks) + " blocking / " +
     blanks + " unassigned / " + issues.warnings.length + " warnings";
@@ -888,6 +898,94 @@ function smartAdjustmentsDialog() {
     if (data.status === "error") { status.textContent = "Monthly optimization failed. Your draft was not changed."; return; }
     if (!active()) return notify("Draft changed. Recalculate adjustments.");
     const { before, plan, manualPlan, confirmed } = data;
+    const reviewOperations = (candidate, back) => {
+      const draft = structuredClone(current.draft);
+      if (candidate) {
+        if (!adjustmentPlan(current, candidate.cells, { today })) return notify("The candidate changed a protected assignment.");
+        assignmentsFromGeneration(draft, candidate.cells);
+        for (const change of candidate.changes.filter(c => c.manual && c.code)) draft.sources[change.key] = "manual";
+      }
+      const base = { ...current, draft };
+      const relief = reliefOptions(base, today);
+      const selectedDates = new Set(relief.map(entry => entry.date)), excluded = new Set();
+      const panel = make("div"), projection = make("p", "", { role: "status" });
+      const manual = candidate?.changes.filter(c => c.manual) || [];
+      const manualAck = input("checkbox", "");
+      let projected, required = [], selection;
+      const apply = button("Approve & Apply All Adjustments", () => {
+        if (!active() || !projected || apply.disabled) return;
+        const verified = applyRequirementSelection(selection.trial, selection.selected, today, confirmed);
+        if (!verified || editorValidation(verified.context).errors.length >= before.errors.length) return notify("Recalculate adjustments before approving.");
+        const accepted = verified.context.draft;
+        preview = true;
+        editDraft(d => {
+          if (candidate) {
+            d.cells = accepted.cells;
+            d.sources = accepted.sources;
+          }
+          d.relief = accepted.relief;
+          d.operationalExceptions = accepted.operationalExceptions;
+        });
+        lastRecovery = history.current;
+        $("undo-recovery").hidden = false;
+        confirmDialog();
+      }, { class: "primary", disabled: "" });
+      const refresh = () => {
+        const moves = relief.filter(entry => selectedDates.has(entry.date)).flatMap(entry => entry.moves);
+        const trial = reviewRelief(base, moves, today);
+        required = trial ? requirementOptions(trial, today, confirmed) : [];
+        const selected = required.filter(p => !excluded.has(p.id)).map(p => p.id);
+        selection = { trial, selected };
+        projected = trial && applyRequirementSelection(trial, selected, today, confirmed);
+        const issues = projected && editorValidation(projected.context);
+        const totals = projected && operationalAudit(projected.context);
+        const bad = !projected || !active() || !selected.length && !moves.length ||
+          issues.errors.length >= before.errors.length || manual.length && !manualAck.checked;
+        apply.disabled = Boolean(bad);
+        projection.textContent = !projected ? "This relief selection is no longer safe." :
+          `Blocking issues: ${before.errors.length} → ${issues.errors.length}. Original minimum coverage: ${totals.original.met}/${totals.original.needed}. ` +
+          `Coverage with selected exceptions: ${totals.effective.met}/${totals.effective.needed}.`;
+        return issues;
+      };
+      const show = () => {
+        const issues = refresh();
+        const fields = required.map(p => {
+          const check = input("checkbox", "");
+          check.checked = !excluded.has(p.id);
+          check.setAttribute("aria-label", `Include ${groupLabel(base, p.group)} ${p.date} ${p.shift} ${exceptionLabels[p.field]}`);
+          check.dataset.exceptionId = p.id;
+          check.onchange = () => {
+            if (check.checked) excluded.delete(p.id); else excluded.add(p.id);
+            show();
+            panel.querySelector(`[data-exception-id="${CSS.escape(p.id)}"]`)?.focus();
+          };
+          return [check, groupLabel(base, p.group), p.date, exceptionShifts[p.field] || p.shift,
+            exceptionLabels[p.field], p.current, p.approved, p.actual, p.reason];
+        });
+        panel.replaceChildren(...(fields.length ? [reportTable(["Include", "Group", "Date", "Shift", "Requirement", "Current", "Proposed", "Actual", "Reason"], fields)] :
+          [make("p", "No remaining date-specific requirement exceptions to propose for this selection.")]),
+          ...(issues?.errors.length ? [validationSummary(issues)] : []));
+      };
+      manualAck.onchange = () => refresh();
+      const names = new Map(base.people.map(p => [p.id, p]));
+      const reliefRows = relief.map(entry => {
+        const check = input("checkbox", "");
+        check.checked = true;
+        check.setAttribute("aria-label", `Include coordinated relief on ${entry.date}`);
+        check.onchange = () => { if (check.checked) selectedDates.add(entry.date); else selectedDates.delete(entry.date); show(); };
+        return [check, entry.date, entry.moves.map(m => `${names.get(m.person).name}: ${groupLabel(base, names.get(m.person).group)} → ${groupLabel(base, m.to)} (${draft.cells[key(m.person, m.date)]})`).join("; "),
+          entry.impact.map(item => `${groupLabel(base, item.group)} ${item.shift}: ${item.before} → ${item.after} (min ${item.minimum})`).join("; ")];
+      });
+      show();
+      openDialog("Review Proposed Adjustments", [
+        make("p", "Choose which date-specific adjustments to approve. Original requirements stay recorded; no scheduling rule or protected assignment is waived."),
+        ...(reliefRows.length ? [make("h3", "Eligible relief staffing"), reportTable(["Include", "Date", "Staff and groups", "Actual coverage"], reliefRows)] : []),
+        ...(manual.length ? [make("h3", "Manual assignment changes require separate approval"),
+          reportTable(["Staff", "Date", "Before", "After"], manual.map(c => [c.staff, c.date, c.old || "—", c.code || "—"])),
+          row(label("I approve these exact manual changes", manualAck))] : []),
+        projection, row(apply, button("Back to Smart Adjustments", back)), panel
+      ]);
+    };
     const explain = candidate => {
       const after = candidate || before;
       const content = [make("p", `Blocking issues: ${before.errors.length} → ${after.errors.length}. Warnings: ${before.warnings.length} → ${after.warnings.length}.`),
@@ -899,7 +997,7 @@ function smartAdjustmentsDialog() {
       if (confirmed.length && after.errors.length) {
         const evidence = make("details");
         evidence.append(make("summary", "Confirmed conflicts in the original settings"), ...confirmed.map(i =>
-          make("p", [i.group, i.staff, i.date, i.end, i.shift, i.reason, i.current, i.available, i.action].filter(Boolean).join(" / "))));
+          make("p", [groupLabel(current, i.group), i.staff, i.date, i.end, i.shift, i.reason, i.current, i.available, i.action].filter(Boolean).join(" / "))));
         content.push(evidence);
       }
       if (candidate?.exceptions.length) content.push(make("h3", "Proposed date-specific OFF cap exceptions"),
@@ -911,7 +1009,7 @@ function smartAdjustmentsDialog() {
         content.push(changes);
       }
       const actions = row();
-      if (candidate) {
+      if (candidate && !candidate.exceptions.length) {
         const apply = button("Approve & Apply All", () => {
           if (!active()) return notify("Draft changed. Recalculate adjustments.");
           const checked = adjustmentPlan(current, candidate.cells, { today, demand: candidate.demand });
@@ -939,12 +1037,14 @@ function smartAdjustmentsDialog() {
         }
         actions.append(apply);
       }
+      if (after.errors.length || candidate?.exceptions.length) actions.append(button("Review Proposed Adjustments", () => reviewOperations(candidate, () => explain(candidate)), { class: "primary" }));
       if (manualPlan && candidate !== manualPlan) actions.append(button("Review alternative with manual changes", () => explain(manualPlan)));
       if (candidate && candidate === manualPlan) actions.append(button("Keep manual assignments", () => explain(plan)));
       actions.append(button("Back to review", confirmDialog));
       openDialog("Smart Adjustments", [...content, actions]);
     };
-    explain(plan);
+    if (!plan || plan.exceptions.length) reviewOperations(plan, () => explain(plan));
+    else explain(plan);
   };
   job.postMessage({ mode: "smart-adjustments", context: current, options: { today, strategy: $("generation").value } });
 }
@@ -982,12 +1082,13 @@ function finalCsvDialog(issues) {
     ...(exportError ? [make("p", exportError)] : []),
     ...(!issues.errors.length ? [] : [row(button("Calculate Smart Adjustments", smartAdjustmentsDialog))]),
     ...(Object.keys(current.draft.relief || {}).length ? [make("p", "Date-specific relief stays in the draft; schedule upload stores shifts, not temporary groups.")] : []),
+    ...operationalAuditContent(current),
     reasons
   ]);
 }
 
 function confirmDialog() {
-  const issues = validate(current);
+  const issues = editorValidation(current);
   if (finalCsvMode) return finalCsvDialog(issues);
   if (issues.errors.length) {
     const reasons = validationSummary({ errors: issues.errors, warnings: [] }, false);
@@ -1162,10 +1263,26 @@ function reportTable(headers, values) {
   const body = table.createTBody();
   for (const valuesRow of values) {
     const tr = body.insertRow();
-    for (const value of valuesRow) tr.insertCell().textContent = String(value);
+    for (const value of valuesRow) {
+      const cell = tr.insertCell();
+      if (value instanceof Node) cell.append(value);
+      else cell.textContent = String(value);
+    }
   }
   wrapper.append(table);
   return wrapper;
+}
+
+function operationalAuditContent(context) {
+  if (!Object.keys(context.draft.operationalExceptions || {}).length) return [];
+  const { original, effective, reasons } = operationalAudit(context);
+  const details = make("details");
+  details.append(make("summary", `Approved coverage exceptions (${reasons.length})`),
+    reportTable(["Group", "Date", "Shift", "Requirement", "Original", "Approved", "Actual now", "Reason", "Approved at", "Status"],
+      reasons.map(item => [groupLabel(context, item.group), item.date, exceptionShifts[item.field] || item.shift,
+        exceptionLabels[item.field], item.original, item.approved, item.actualNow, item.reason, item.at,
+        item.active ? "Active" : "Inactive: requirement changed"])));
+  return [make("p", `Original minimum coverage: ${original.met}/${original.needed}. Coverage with approved exceptions: ${effective.met}/${effective.needed}.`), details];
 }
 const countPass = day => day.shifts.every(s => s.count >= s.min && (s.max === null || s.count <= s.max));
 const targetRatio = day => day.shifts.reduce((sum, s) => sum + Math.min(s.count, s.target), 0) + "/" +
@@ -1181,6 +1298,7 @@ function renderReport(report, issues) {
       counts: Object.fromEntries(current.catalog.map(s => [s.id, days.reduce((sum, d) => sum + (d.counts[s.id] || 0), 0)])) };
   });
   $("result-report").replaceChildren(
+    ...operationalAuditContent(current),
     make("p", report.staff.filter(p => p.work || p.off || p.leave).length + " staff / " + report.dates +
       " dates scheduled / " + report.working + " working shifts / " + report.missing + " unassigned"),
     make("p", issues.errors.length + " blocking / " + issues.warnings.length + " warnings / " +
@@ -1213,10 +1331,10 @@ const coverageChanges = item => (item.changes || [item]).filter(c =>
   c.rule || ["min", "max", "target"].includes(c.field)).map(c => [c.group, c.date, c.shift].join("|"));
 const overlapsCoverage = (a, b) => coverageChanges(a).some(cell => coverageChanges(b).includes(cell));
 function coverageChangeTable(item) {
-  const changes = make("details"), names = new Map(groupPairs(current));
+  const changes = make("details");
   changes.append(make("summary", item.changes.length + " exact-date coverage changes"),
     reportTable(["Group", "Date", "Shift", "Previous target / cap", "Proposed target / cap"], item.changes.map(c => [
-      names.get(c.group) || c.group, c.date, c.shift, c.previous.target + " / " + c.previous.max,
+      groupLabel(current, c.group), c.date, c.shift, c.previous.target + " / " + c.previous.max,
       c.rule.target + " / " + (c.rule.max ?? "Unlimited")
     ])));
   return changes;
@@ -1264,7 +1382,7 @@ function recommendationPanel(flow, guard) {
     current.people.filter(p => p.group !== "unassigned" && !current.conflicts.includes(p.id)).flatMap(person => {
       const targets = reliefTargets(current, best, person, options);
       if (!targets.length) return [];
-      const control = choose([["", "Keep in " + (names.get(person.group) || person.group)], ...targets.map(g => [g.id, g.name])], "");
+      const control = choose([["", "Keep in " + groupLabel(current, person.group)], ...targets.map(g => [g.id, g.name])], "");
       control.setAttribute("aria-label", "Month-only relief: " + person.name);
       return [{ person, control }];
     }) : [];
@@ -1280,7 +1398,7 @@ function recommendationPanel(flow, guard) {
   testButton.disabled = true;
   for (const item of result.suggestions || []) {
     const control = input("checkbox", "");
-    const name = item.title || [names.get(item.group) || item.group, item.staff, item.date, item.shift,
+    const name = item.title || [groupLabel(current, item.group), item.staff, item.date, item.shift,
       item.current + " to " + item.proposed].filter(Boolean).join(" / ");
     control.onchange = () => {
       if (control.checked) for (const entry of selected) if (entry.control !== control && overlapsCoverage(item, entry.item)) entry.control.checked = false;
@@ -1337,7 +1455,7 @@ function recommendationPanel(flow, guard) {
     ] : []),
     ...(relief.length ? [make("h3", "Test Month-only Relief"),
       make("p", "These staff are eligible for at least one shortage. The full-month trial must show that the donor group loses no required coverage. Permanent brand assignments are unchanged."),
-      ...relief.map(({ person, control }) => row(label(person.name + " / " + (names.get(person.group) || person.group), control)))] : []),
+      ...relief.map(({ person, control }) => row(label(person.name + " / " + groupLabel(current, person.group), control)))] : []),
     row(autoButton, testButton, compare, edit),
     ...(!improved && !staffing.empty.length ? [make("p", "No tested change improved this plan. Review staff eligibility, retained assignments and required coverage. Temporary transfers can be reviewed in Brand groups."),
       row(button("Review Brand Groups", groupsDialog), button("Review Staff Eligibility", () => preferencesDialog()))] : []),
@@ -1582,7 +1700,7 @@ function reviewCandidates(candidates, guard, trial, detail = {}) {
           current.groups.find(g => g.id === move.from)?.name || "Unassigned", current.groups.find(g => g.id === move.group)?.name]))] :
         item.changes ? [make("p", item.title), coverageChangeTable(item)] :
         item.releaseOff ? [make("p", item.title + " / " + item.releaseOff.map(k => k.split("|")[1]).join(", "))] :
-        [make("p", [item.group, item.date, item.shift, item.current + " to " + item.proposed].filter(Boolean).join(" / "))])] : []),
+        [make("p", [groupLabel(current, item.group), item.date, item.shift, item.current + " to " + item.proposed].filter(Boolean).join(" / "))])] : []),
     ...(detail.reliefReview ? detail.reliefReview() : []),
     compare, row(label("Preview", pick)),
     ...(detail.approval && detail.before ? [] : [actions]),
@@ -1624,7 +1742,7 @@ function recoveryDialog(result, options, guard, trial = null, before = null) {
   for (const batch of grouped.values()) {
     const item = batch[0], section = make("details");
     const dates = [...new Set(batch.filter(i => i.date).map(i => i.date + (i.end && i.end !== i.date ? " to " + i.end : "")))];
-    section.append(make("summary", item.certainty + ": " + item.reason + " / " + (names.get(item.group) || item.group) +
+    section.append(make("summary", item.certainty + ": " + item.reason + (item.group ? " / " + groupLabel(current, item.group) : "") +
       (item.shift ? " / " + item.shift : "") + (batch.length > 1 ? " (" + batch.length + " occurrences)" : "")),
       make("p", [...new Set(batch.map(i => i.staff).filter(Boolean))].join(", ")),
       make("p", item.action + (item.certainty === "Confirmed" ? " Changes require admin approval." : "")));
@@ -1802,7 +1920,7 @@ function launchGeneration(options, proposals = [], availableProposals = [], base
       } else openDialog("Diagnostic replay result", [make("p", result.reason),
         make("p", "Read-only imported replay. The saved draft is unchanged."),
         ...result.issues?.filter(i => i.certainty === "Confirmed").slice(0, 12).map(i =>
-          make("p", [i.group, i.staff, i.date, i.shift, i.reason].filter(Boolean).join(" / "))) || []]);
+          make("p", [groupLabel(replay, i.group), i.staff, i.date, i.shift, i.reason].filter(Boolean).join(" / "))) || []]);
       return;
     }
     if (result.status === "feasible") {

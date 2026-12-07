@@ -313,7 +313,7 @@ $("resume-source").onclick = () => prepare("resume");
 $("copy-published").onclick = () => prepare("published");
 $("blank-source").onclick = () => prepare("new");
 if (live) {
-  $("source-mode").textContent = "Live read-only / Publishing disabled";
+  $("source-mode").textContent = "Live source / Schedule CSV";
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Colombo", year: "numeric", month: "2-digit" })
     .formatToParts(new Date());
   $("source-month").value = parts.find(p => p.type === "year").value + "-" + parts.find(p => p.type === "month").value;

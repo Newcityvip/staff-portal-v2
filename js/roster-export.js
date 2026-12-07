@@ -1,4 +1,4 @@
-import { coverage, key, totals, weekday, weekdays } from "./roster-model.js";
+import { coverage, datesFor, importedLeave, key, totals, weekday, weekdays } from "./roster-model.js";
 import { coverageReport } from "./roster-policy.js";
 
 export function exportName(snapshot, ext, group = "") {
@@ -6,14 +6,54 @@ export function exportName(snapshot, ext, group = "") {
   const suffix = group ? "-" + (title.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || group) : "";
   return "SYNTHETIC-" + snapshot.team + "-" + snapshot.month + "-r" + snapshot.revision + suffix + "." + ext;
 }
+const formulaPrefix = /^[\s\uFEFF]*[=+\-@]|^[\t\r\n]/;
 const safeCsv = value => {
   let text = String(value ?? "");
-  if (/^[\s\uFEFF]*[=+\-@]|^[\t\r\n]/.test(text)) text = "'" + text;
+  if (formulaPrefix.test(text)) text = "'" + text;
   return '"' + text.replaceAll('"', '""') + '"';
 };
+const scheduleHeader = ["schedule_month", "schedule_date", "staff_id", "login_id", "full_name", "team",
+  "shift_code", "start_time", "end_time", "status", "notes"];
+const csvBytes = rows => rows.map(row => row.map(safeCsv).join(",")).join("\r\n") + "\r\n";
+const scheduleTime = value => /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(value || "") ?
+  (value.length === 5 ? value + ":00" : value) : "";
+
+export function scheduleCsv(context) {
+  const { team, month, people, catalog, draft } = context;
+  const dates = datesFor(month);
+  if (!["Affiliate", "CSP"].includes(team) || !dates.length || !people.length) throw Error("Select staff and a valid team and month.");
+  const ids = new Set(), logins = new Set(), shifts = new Map(catalog.map(shift => [shift.id, shift]));
+  const rows = [scheduleHeader];
+  for (const person of people) {
+    const { id, login, name } = person;
+    if (person.team !== team || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(id || "") ||
+        typeof login !== "string" || !login || login.trim() !== login || formulaPrefix.test(login)) {
+      throw Error("A staff member is missing a usable upload identity.");
+    }
+    if (ids.has(id.toLowerCase()) || logins.has(login.toLowerCase())) throw Error("Duplicate staff ID or login ID in this roster.");
+    ids.add(id.toLowerCase()); logins.add(login.toLowerCase());
+    for (const date of dates) {
+      const k = key(id, date), shift = shifts.get(draft.cells[k]), leave = importedLeave(context, k);
+      if (!shift) throw Error(`Missing or invalid assignment on ${date}.`);
+      if (leave && shift.id !== leave) throw Error(`Restore protected leave on ${date} before export.`);
+      const working = shift.kind === "work";
+      const start = working ? scheduleTime(shift.start) : "", end = working ? scheduleTime(shift.end) : "";
+      if (working ? !start || !end || start === end : !["OFF", "AL", "SL", "UL"].includes(shift.id)) {
+        throw Error(`Unsupported shift or working times on ${date}.`);
+      }
+      rows.push([month, date, id, login, formulaPrefix.test(name || "") ? "" : name,
+        team, shift.id, start, end, working ? "WORKING" : shift.id, "Monthly roster export"]);
+    }
+  }
+  return { bytes: csvBytes(rows), count: rows.length - 1, filename: `${team}_Roster_${month}.csv` };
+}
+
+export function downloadScheduleCsv(file) {
+  downloadFile(file.bytes, "text/csv;charset=utf-8", file.filename);
+}
+
 export function rosterCsv(snapshot, group = "") {
-  const rows = [["schedule_month", "schedule_date", "staff_id", "login_id", "full_name", "team",
-    "shift_code", "start_time", "end_time", "status", "notes"]];
+  const rows = [scheduleHeader];
   const names = new Map(snapshot.groups.map(g => [g.id, g.name]));
   for (const person of snapshot.people.filter(p => !group || p.group === group)) {
     for (const date of snapshot.dates) {
@@ -26,7 +66,7 @@ export function rosterCsv(snapshot, group = "") {
         shift.start, shift.end, shift.kind === "work" ? "WORKING" : shift.id, "SYNTHETIC PROTOTYPE - DO NOT UPLOAD" + note]);
     }
   }
-  return rows.map(row => row.map(safeCsv).join(",")).join("\r\n") + "\r\n";
+  return csvBytes(rows);
 }
 
 const auditHeader = ["Staff", "Staff ID", "Date", "Original approved leave", "Previous assignment", "Replacement", "Reason", "Recorded at"];
@@ -158,11 +198,15 @@ export async function downloadRoster(snapshot, format, group = "") {
   const bytes = format === "audit-csv" ? leaveAuditCsv(snapshot, group) :
     format === "csv" ? rosterCsv(snapshot, group) : await workbookBytes(await loadExcel(), snapshot, group);
   const mime = format !== "xlsx" ? "text/csv;charset=utf-8" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  downloadFile(bytes, mime, format === "audit-csv" ? exportName(snapshot, "csv", group).replace(/\.csv$/, "-leave-audit.csv") :
+    exportName(snapshot, format, group));
+}
+
+function downloadFile(bytes, mime, filename) {
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = format === "audit-csv" ? exportName(snapshot, "csv", group).replace(/\.csv$/, "-leave-audit.csv") :
-    exportName(snapshot, format, group);
+  anchor.download = filename;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

@@ -621,7 +621,7 @@ test('live browser stays disabled off the configured origin and opens a read-onl
     assert.equal(await page.locator('#source-team option[value="Affiliate"]').evaluate(option => option.disabled), true);
     await page.getByRole('button', { name: 'Open Published Copy' }).click();
     const editor = page.frameLocator('#source-editor iframe');
-    await editor.getByText(/Live read-only \/ Publishing disabled/).waitFor();
+    await editor.getByText(/Live source \/ Schedule CSV/).waitFor();
     await editor.locator('#save').click();
     await editor.getByText('Draft saved in this browser.').waitFor();
     const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
@@ -682,7 +682,7 @@ test('live-shaped browser encrypts draft autosaves, restores after refresh and e
   await signIn(page);
   await page.getByRole('button', { name: 'Open New Draft' }).click();
   const editor = page.frameLocator('#source-editor iframe');
-  await editor.getByText(/Live read-only \/ Publishing disabled/).waitFor();
+  await editor.getByText(/Live source \/ Schedule CSV/).waitFor();
   await editor.locator('[data-key="A1|2027-01-03"]').waitFor();
   await editor.getByRole('button', { name: 'Brand groups' }).click();
   await editor.getByLabel('Name', { exact: true }).fill('Shared fixture group');

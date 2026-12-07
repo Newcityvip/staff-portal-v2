@@ -4,7 +4,7 @@ import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAss
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
 import { adjustmentTrial, candidateMetrics, recoveryValidation, reliefTargets, staffingPreflight, validate } from "./roster-generator.js";
 import { recommendRelief, reliefTrial } from "./roster-relief.js";
-import { downloadRoster } from "./roster-export.js";
+import { downloadRoster, downloadScheduleCsv, scheduleCsv } from "./roster-export.js";
 import { asCoverage, coverageGroup, coverageRule, eligible, staffRules, coverageKey, coverageReport, priorities, validCoverage, validRelief } from "./roster-policy.js";
 import { boundary, calendarWeeks, defaultDemand, demandKey, offRange, pairNames, validDemand, weekMasks, workloads } from "./roster-weekly.js";
 import { createDiagnosticBundle, diagnosticMaxBytes, readDiagnosticBundle } from "./roster-diagnostic-bundle.js";
@@ -43,6 +43,7 @@ if ((fixtureMode || liveMode) && (!fixture || fixture.model?.leaveOrigin !== "pu
 const initial = fixture || restore(localStorage);
 const publishFixture = loopback && fixtureMode && fixture?.publishFixture && document.body.dataset.rosterPublishFixture === "enabled";
 const publishLive = liveMode && fixture?.livePublishing === true && location.protocol === "https:";
+const finalCsvMode = liveMode && !publishLive;
 const loaded = structuredClone(initial.model);
 const history = createHistory(initial.model);
 let team = initial.team, month = initial.month, group = "", preview = false;
@@ -53,7 +54,7 @@ group = fixture?.view?.group || "";
 let showReport = false;
 if (fixture) {
   $("roster-mode").textContent = publishFixture ? "Fixture source / Simulated publishing enabled" :
-    publishLive ? "Live source / Reviewed publishing" : (liveMode ? "Live read-only" : "Fixture source") + " / Publishing disabled";
+    publishLive ? "Live source / Reviewed publishing" : finalCsvMode ? "Live source / Schedule CSV" : "Fixture source / Publishing disabled";
   $("team").disabled = $("month").disabled = true;
   $("roster-mode").append(document.createTextNode(" / "));
   const back = document.createElement("a");
@@ -357,11 +358,11 @@ function render() {
   $("preview").disabled = false;
   $("preview").title = "Review the current draft; confirmation remains subject to validation";
   $("confirm").disabled = false;
-  $("confirm").title = issues.errors.length ? "Review blocking validation issues before publishing" : "";
+  $("confirm").title = issues.errors.length ? "Review blocking validation issues before " + (finalCsvMode ? "CSV export" : "publishing") : "";
   $("confirmation-blockers").hidden = preview || !issues.errors.length;
   const confirmationStatus = $("confirmation-status");
   confirmationStatus.hidden = !preview && !issues.errors.length;
-  confirmationStatus.textContent = issues.errors.length ? "Publishing blocked: " + issues.errors.length + " validation issues." :
+  confirmationStatus.textContent = issues.errors.length ? (finalCsvMode ? "CSV export" : "Publishing") + " blocked: " + issues.errors.length + " validation issues." :
     issues.warnings.length ? issues.warnings.length + " warnings to review. No blocking issues." : "No blocking issues.";
   const blanks = issues.errors.filter(item => item.type === "missing").length;
   $("validation-title").textContent = "Monthly validation / " + (issues.errors.length - blanks) + " blocking / " +
@@ -916,8 +917,46 @@ function smartAdjustmentsDialog() {
   }, 30);
 }
 
+const leaveReminder = "Please check the Future_Leave_Requests tab in the Staff Schedule & Leave Management spreadsheet and ensure all approved leave requests for the selected month are included in the roster.";
+
+function finalCsvDialog(issues) {
+  const revision = history.current, scope = [team, month];
+  const acknowledgement = input("checkbox", ""), status = make("p", "", { role: "status" });
+  let file, exportError = "";
+  if (!issues.errors.length) {
+    try { file = scheduleCsv(current); }
+    catch (error) { exportError = error.message; }
+  }
+  const blockers = issues.errors.length + Number(Boolean(exportError));
+  const dashboard = make("a", "Open Admin Dashboard", { href: "admin.html", target: "_blank", rel: "noopener" });
+  dashboard.hidden = true;
+  const download = button("Download Schedule CSV", () => {
+    if (!file || !acknowledgement.checked || revision !== history.current || team !== scope[0] || month !== scope[1]) return;
+    try {
+      downloadScheduleCsv(file);
+      status.textContent = "Schedule CSV downloaded successfully. Go to Admin Dashboard → Upload Schedule to upload the file to the main schedule database.";
+      dashboard.hidden = false;
+    } catch (error) { status.textContent = "Export failed: " + error.message; }
+  }, { class: "primary", disabled: "" });
+  acknowledgement.onchange = () => { download.disabled = !file || !acknowledgement.checked; };
+  const reasons = validationSummary(issues, false);
+  if (blockers) for (const details of reasons.querySelectorAll("details")) details.open = true;
+  openDialog("Final Roster Confirmation", [
+    make("p", `${team} · ${month} · Total staff: ${current.people.length} · Total roster entries: ${file?.count ?? current.people.length * current.dates.length}`),
+    make("p", `Blocking issues: ${blockers} · Non-blocking warnings: ${issues.warnings.length}`),
+    make("p", leaveReminder), row(label("I acknowledge the reminder", acknowledgement)),
+    row(download, button("Back to Editor", () => { $("dialog").close(); preview = false; render(); })),
+    status, dashboard,
+    ...(exportError ? [make("p", exportError)] : []),
+    ...(!issues.errors.length ? [] : [row(button("Calculate Smart Adjustments", smartAdjustmentsDialog))]),
+    ...(Object.keys(current.draft.relief || {}).length ? [make("p", "Date-specific relief stays in the draft; schedule upload stores shifts, not temporary groups.")] : []),
+    reasons
+  ]);
+}
+
 function confirmDialog() {
   const issues = validate(current);
+  if (finalCsvMode) return finalCsvDialog(issues);
   if (issues.errors.length) {
     const reasons = validationSummary({ errors: issues.errors, warnings: [] }, false);
     for (const section of reasons.querySelectorAll("details")) section.open = true;
@@ -944,7 +983,7 @@ function confirmDialog() {
   openDialog(publishLive && !hasRelief ? "Final roster confirmation" : "Simulated final confirmation", [
     make("p", publishFixture ? "This can publish to the local fixture only. No production writes." :
       publishLive ? "Review the exact schedule changes before publishing." : "Production publishing is unavailable in prototype mode."),
-    make("p", "Please check the Future_Leave_Requests tab in the Staff Schedule & Leave Management spreadsheet and ensure all approved leave requests for the selected month are included in the roster."),
+    make("p", leaveReminder),
     ...(hasRelief ? [make("p", "Date-specific relief is draft planning only. The schedule publishing format cannot carry group relief.")] : []),
     ...(!hasRelief && (publishFixture || publishLive) ? [row(button(publishFixture ? "Review simulated publish" : "Review schedule changes",
       () => publishRosterDialog(revision), { class: "primary" }))] : []),
@@ -1828,6 +1867,7 @@ $("generate").onclick = run;
 $("diagnostic-bundle").onclick = () => diagnosticDialog();
 $("source").onchange = updateExportGroups;
 for (const format of ["csv", "xlsx", "audit-csv"]) $(format).onclick = async () => {
+  if (finalCsvMode && format === "csv") return confirmDialog();
   try { $(format).disabled = true; await downloadRoster(exportRecord(), format, $("export-group").value); }
   catch (error) { notify("Export failed: " + error.message); }
   finally { $(format).disabled = false; }

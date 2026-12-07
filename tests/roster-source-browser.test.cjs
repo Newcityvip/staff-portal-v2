@@ -29,6 +29,55 @@ async function setup(t, options, width) {
   return { page, base, external, errors, reads };
 }
 
+test('live editor confirms the final CSV with acknowledgment and blocks an incomplete roster', async t => {
+  const { page, base, external, errors } = await setup(t, {}, 1280);
+  const { seed, contextFor, key, weekday } = await import('../js/roster-model.js');
+  const model = seed(), team = 'Affiliate', month = '2027-01';
+  model.people = model.people.filter(person => person.team === team).slice(0, 1);
+  model.leaveOrigin = 'published';
+  const current = contextFor(model, team, month), id = current.people[0].id;
+  for (const date of current.dates) current.draft.cells[key(id, date)] = [0, 6].includes(weekday(date)) ? 'OFF' : 'AM';
+  current.draft.cells[key(id, '2027-01-08')] = 'AL';
+  const missing = key(id, '2027-01-07');
+  const start = async blocked => {
+    const draft = structuredClone(model);
+    if (blocked) delete contextFor(draft, team, month).draft.cells[missing];
+    await page.unroute(base + 'csv-test-host');
+    await page.route(base + 'csv-test-host', route => route.fulfill({ contentType: 'text/html', body: `<script>
+      window.addEventListener('message', event => {
+        if (event.origin === location.origin && event.data.type === 'roster-editor-ready') {
+          event.source.postMessage({ type: 'roster-editor-model', handoff: ${JSON.stringify({ model: draft, month, team })} }, location.origin);
+        }
+      });</script><iframe src="admin-roster.html?source=live"></iframe>` }));
+    await page.goto(base + 'csv-test-host');
+    const frame = page.frameLocator('iframe');
+    await frame.locator('#roster-mode').getByText(/Live source \/ Schedule CSV/).waitFor();
+    await frame.locator('#csv').click();
+    return frame.getByRole('dialog', { name: 'Final Roster Confirmation' });
+  };
+  const dialog = await start(false);
+  const button = dialog.getByRole('button', { name: 'Download Schedule CSV' });
+  assert.equal(await dialog.getByRole('button', { name: /publish|simulated snapshot/i }).count(), 0);
+  await dialog.getByText(/Total staff: 1.*Total roster entries: 31/).waitFor();
+  await dialog.getByText(/Blocking issues: 0.*Non-blocking warnings: [1-9]/).waitFor();
+  assert.equal(await button.isDisabled(), true);
+  await dialog.getByLabel('I acknowledge the reminder').check();
+  assert.equal(await button.isEnabled(), true);
+  const [file] = await Promise.all([page.waitForEvent('download'), button.click()]);
+  assert.equal(file.suggestedFilename(), 'Affiliate_Roster_2027-01.csv');
+  const bytes = await fs.readFile(await file.path(), 'utf8');
+  assert.match(bytes, /"2027-01-08".*"AL","","","AL"/);
+  assert.doesNotMatch(bytes, /SYNTHETIC PROTOTYPE/);
+  await dialog.getByText(/Schedule CSV downloaded successfully/).waitFor();
+  assert.equal(await dialog.getByRole('link', { name: 'Open Admin Dashboard' }).getAttribute('href'), 'admin.html');
+
+  const blocked = await start(true);
+  await blocked.getByLabel('I acknowledge the reminder').check();
+  assert.equal(await blocked.getByRole('button', { name: 'Download Schedule CSV' }).isDisabled(), true);
+  assert.deepEqual(external, []);
+  assert.deepEqual(errors, []);
+});
+
 test('fixture browser generates, reviews, acknowledges and verifies a simulated monthly publish', async t => {
   const { page, base, external, errors } = await setup(t, { publishing: true }, 1280);
   await page.goto(base + 'admin-roster-source.html');

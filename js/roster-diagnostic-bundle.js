@@ -8,7 +8,7 @@ const chooseFields = (object, fields) => Object.fromEntries(fields.filter(name =
   .map(name => [name, object[name]]));
 const coverageFields = ["min", "target", "max", "priority", "enabled"];
 const demandFields = ["minWork", "maxOff", "preferredOff", "workload"];
-const ruleFields = ["offPolicy", "weeklyOff", "maxRun", "rest", "fair"];
+const ruleFields = ["offPolicy", "weeklyOff", "maxRun", "rest", "fair", "approvedOpeningOff"];
 const prefFields = ["weeklyOff", "maxRun", "rest", "consecutiveOff", "fixed", "allowed", "preferred", "offPair",
   "offDays", "preferConsecutiveOff", "preferredOffRun", "rotate", "restrictRotation"];
 const shiftFields = ["id", "kind", "start", "end", "color"];
@@ -38,7 +38,9 @@ export function createDiagnosticBundle(context, options = {}) {
       relief: cells(filtered(draft.relief, ["from", "to", "shift"])),
       leaveOverrides: cells(filtered(draft.leaveOverrides, ["original", "replacement"])),
       staffLocks: Object.fromEntries([...aliases].filter(([id]) => draft.staffLocks[id]).map(([, alias]) => [alias, true])),
-      coverage: filtered(draft.coverage, coverageFields), demand: filtered(draft.demand, demandFields), rules: chooseFields(draft.rules, ruleFields),
+      coverage: filtered(draft.coverage, coverageFields), demand: filtered(draft.demand, demandFields),
+      rules: { ...chooseFields(draft.rules, ruleFields), approvedOpeningOff: Object.fromEntries(
+        Object.entries(draft.rules.approvedOpeningOff || {}).flatMap(([id, date]) => aliases.has(id) ? [[aliases.get(id), date]] : [])) },
       preferences: Object.fromEntries([...aliases].filter(([id]) => draft.preferences[id]).map(([id, alias]) =>
         [alias, chooseFields(draft.preferences[id], prefFields)]))
     }
@@ -104,7 +106,8 @@ export function readDiagnosticBundle(text) {
     !table(draft.staffLocks, (k, v) => peopleSet.has(k) && typeof v === "boolean") ||
     !table(draft.coverage, (k, v) => settingKey(k, true) && (typeof v === "number" && scalar(v) || byFields(v, coverageFields))) ||
     !table(draft.demand, (k, v) => settingKey(k, false) && byFields(v, demandFields)) ||
-    !byFields(draft.rules, ruleFields) || !["paired", "legacy"].includes(draft.rules.offPolicy) ||
+    !byFields(draft.rules, ruleFields, (v, name) => name === "approvedOpeningOff" ?
+      table(v, (id, date) => peopleSet.has(id) && date === dates[0]) : scalar(v)) || !["paired", "legacy"].includes(draft.rules.offPolicy) ||
     !bounded(draft.rules.maxRun, 31) || !bounded(draft.rules.rest, 120) ||
     !table(draft.preferences, (id, v) => peopleSet.has(id) && byFields(v, prefFields, (v, name) =>
       ["allowed", "offDays"].includes(name) ? list(v, 16, item => typeof item === "string" && item.length <= 8) : scalar(v)) &&

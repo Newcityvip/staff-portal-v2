@@ -770,6 +770,130 @@ test('live-shaped browser encrypts draft autosaves, restores after refresh and e
   assert.deepEqual(f.writes, []);
 });
 
+test('active roster renewal retries a rejected bridge request without tearing down the editor', async t => {
+  const { chromium } = require('playwright');
+  const { startPreview } = require('../scripts/roster-preview.cjs');
+  const f = await fixture(), server = await startPreview(0, '127.0.0.1', { fixture: true });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port, worker = 'https://staff-portal-api-v2.mdrobiulislam.workers.dev';
+  const browser = await chromium.launch({ headless: true, channel: process.env.PORTAL_TEST_BROWSER || 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
+  page.setDefaultTimeout(8000);
+  await page.clock.setFixedTime(new Date(f.clock()));
+  const failures = ['bridge'];
+  let snapshotDenied = false;
+  const requests = [];
+  await page.route('**/*', async route => {
+    const req = route.request(), url = req.url();
+    if (url === base + '/js/roster-live-config.js') return route.fulfill({ contentType: 'text/javascript',
+      body: 'export const rosterLiveEnabled=true, rosterContinuityEnabled=true, rosterLiveOrigin=' + JSON.stringify(base) +
+        ', rosterWorker=' + JSON.stringify(worker) + ', rosterPublishEnabled=false;' });
+    if (url.startsWith(base)) return route.continue();
+    if (!url.startsWith(worker + '/roster/v1/')) return route.abort();
+    const headers = { 'Access-Control-Allow-Origin': base, 'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    const path = new URL(url).pathname, body = req.postDataJSON(), auth = req.headers().authorization?.slice(7);
+    requests.push(body.action || path.split('/').at(-1));
+    if (path.endsWith('/snapshot') && snapshotDenied) {
+      snapshotDenied = false;
+      return route.fulfill({ headers, status: 403, json: { ok: false } });
+    }
+    if (path.endsWith('/session') && body.action === 'refresh' && failures.length) {
+      const failure = failures.shift();
+      if (failure === 'bridge') {
+        const rejected = f.direct(await f.signed({ operation: 'session', action: 'refresh', session: auth }, -31000));
+        assert.equal(rejected.status, 403);
+        return route.fulfill({ headers, status: rejected.status, json: rejected.body });
+      }
+      if (failure === 'network') return route.abort('internetdisconnected');
+      if (failure === 'timeout') return route.abort('timedout');
+      return route.fulfill({ headers, status: failure, json: { ok: false } });
+    }
+    const response = await f.send(path, body, { auth });
+    return route.fulfill({ headers, status: response.status, json: await response.json() });
+  });
+  await page.goto(base + '/admin-roster-source.html?source=live');
+  await page.getByLabel('Admin Login ID').fill('root-admin');
+  await page.getByLabel('Password').fill('fixture-pw');
+  await page.getByRole('button', { name: 'Sign In' }).click();
+  await page.getByRole('button', { name: 'Open Published Copy' }).click();
+  const editor = page.frameLocator('#source-editor iframe');
+  const cell = editor.locator('[data-key="A1|2027-01-02"]');
+  await cell.waitFor();
+  f.advance(241000);
+  await page.clock.setFixedTime(new Date(f.clock()));
+  const recovered = page.waitForResponse(r => r.url().endsWith('/session') && r.status() === 200, { timeout: 4500 });
+  await cell.click();
+  await recovered;
+  assert.equal(await page.locator('#roster-login').isHidden(), true);
+  assert.equal(await cell.isVisible(), true);
+  assert.deepEqual(requests.filter(x => x === 'refresh'), ['refresh', 'refresh']);
+
+  await editor.locator('#assignment').selectOption('AL');
+  await editor.getByRole('button', { name: 'Assign', exact: true }).click();
+  await editor.getByText(/Draft saved on this device at/).waitFor();
+  const advance = async () => {
+    f.advance(241000);
+    await page.clock.setFixedTime(new Date(f.clock()));
+  };
+  for (const failure of ['network', 'timeout', 429, 503]) {
+    await advance();
+    failures.push(failure);
+    const retry = page.waitForResponse(r => r.url().endsWith('/session') && r.status() === 200, { timeout: 4500 });
+    await cell.click();
+    await retry;
+    assert.equal(await page.locator('#roster-login').isHidden(), true);
+    assert.equal(await cell.textContent(), 'AL');
+  }
+  await advance();
+  failures.push(429, 503);
+  const bounded = page.waitForResponse(r => r.url().endsWith('/session') && r.status() === 503, { timeout: 4500 });
+  await cell.click();
+  await bounded;
+  assert.equal(await cell.textContent(), 'AL');
+  const reconnect = page.waitForResponse(r => r.url().endsWith('/session') && r.status() === 200, { timeout: 4500 });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await reconnect;
+  await editor.getByRole('button', { name: 'Undo', exact: true }).click();
+  assert.notEqual(await cell.textContent(), 'AL');
+  await editor.getByRole('button', { name: 'Redo', exact: true }).click();
+  await editor.getByText(/Draft saved on this device at/).waitFor();
+  assert.equal(await cell.textContent(), 'AL');
+
+  await editor.locator('#preview').click();
+  await editor.locator('#confirm').click();
+  await editor.getByRole('button', { name: 'Calculate Smart Adjustments' }).press('Enter');
+  await editor.getByRole('button', { name: 'Back to Editor', exact: true }).waitFor();
+  await editor.getByRole('button', { name: 'Back to Editor', exact: true }).click();
+  assert.equal(await page.locator('#roster-login').isHidden(), true);
+  assert.equal(await cell.textContent(), 'AL');
+
+  await editor.getByText('Review source', { exact: true }).click();
+  snapshotDenied = true;
+  const sourceRecovered = page.waitForResponse(r => r.url().endsWith('/snapshot') && r.status() === 200, { timeout: 4500 });
+  await page.getByRole('button', { name: 'Refresh Data' }).click();
+  await sourceRecovered;
+  await page.locator('#resume-editor').click();
+  assert.equal(await cell.textContent(), 'AL');
+
+  await advance();
+  failures.push(403, 403);
+  await cell.click();
+  await page.getByText(/Session ended/).waitFor();
+  assert.equal(await page.locator('#source-editor iframe').count(), 0);
+  await page.getByLabel('Admin Login ID').fill('root-admin');
+  await page.getByLabel('Password').fill('fixture-pw');
+  await page.getByRole('button', { name: 'Sign In' }).click();
+  await page.getByRole('button', { name: 'Resume Local Draft' }).click();
+  assert.equal(await cell.textContent(), 'AL');
+  await page.getByRole('button', { name: /Sign out/i }).click();
+  await page.getByText('Signed out. Your saved draft is kept.').waitFor();
+  assert.equal(requests.filter(x => x === 'logout').length, 1);
+  assert.ok(!requests.includes('publish'));
+});
+
 test('HTTPS-shaped roster editor publishes once through the parent session to the mocked Worker and Apps Script', async () => {
   const { chromium } = require('playwright');
   const { startPreview } = require('../scripts/roster-preview.cjs');

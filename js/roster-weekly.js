@@ -1,4 +1,4 @@
-import { dateAt, dayIndex, heldBlank, isLocked, key, optionalLimit, weekday, weekdays } from "./roster-model.js";
+import { dateAt, dayIndex, heldBlank, isLocked, key, operationalLimit, optionalLimit, weekday, weekdays } from "./roster-model.js";
 
 export const pairedPolicy = context => context.draft.rules.offPolicy === "paired";
 // Keep the saved preference indices. Index 0 was the old Sun/Mon pair.
@@ -69,7 +69,10 @@ export const demandKey = (group, period) => group + "|" + period;
 export function demandRule(context, group, date) {
   const stored = context.draft.demand || {};
   const rule = { ...defaultDemand, ...(stored[demandKey(group, date)] ?? stored[demandKey(group, weekdays[weekday(date)])]) };
-  return { ...rule, maxOff: optionalLimit(rule.maxOff), preferredOff: optionalLimit(rule.preferredOff) };
+  const normalized = { ...rule, maxOff: optionalLimit(rule.maxOff), preferredOff: optionalLimit(rule.preferredOff) };
+  if (!validDemand(normalized)) return normalized;
+  return { ...normalized, minWork: operationalLimit(context, group, date, "WORKING", "minWork", normalized.minWork),
+    maxOff: operationalLimit(context, group, date, "OFF", "maxOff", normalized.maxOff) };
 }
 export function validDemand({ workload, maxOff, preferredOff, minWork }) {
   const count = n => Number.isInteger(n) && n >= 0;

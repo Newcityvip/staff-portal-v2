@@ -1,4 +1,4 @@
-import { dateAt, datesFor, dayIndex, key, teams, weekdays } from "./roster-model.js";
+import { dateAt, datesFor, dayIndex, exceptionKey, key, teams, weekdays } from "./roster-model.js";
 
 const format = "spv2-roster-diagnostic-3";
 const datePattern = /^20\d\d-\d\d-\d\d$/;
@@ -8,6 +8,7 @@ const chooseFields = (object, fields) => Object.fromEntries(fields.filter(name =
   .map(name => [name, object[name]]));
 const coverageFields = ["min", "target", "max", "priority", "enabled"];
 const demandFields = ["minWork", "maxOff", "preferredOff", "workload"];
+const exceptionFields = ["group", "date", "shift", "field", "original", "approved", "actual", "reason", "at"];
 const ruleFields = ["offPolicy", "weeklyOff", "maxRun", "rest", "fair", "approvedOpeningOff"];
 const prefFields = ["weeklyOff", "maxRun", "rest", "consecutiveOff", "fixed", "allowed", "preferred", "offPair",
   "offDays", "preferConsecutiveOff", "preferredOffRun", "rotate", "restrictRotation"];
@@ -36,6 +37,7 @@ export function createDiagnosticBundle(context, options = {}) {
     conflicts: (context.conflicts || []).map(id => aliases.get(id)).filter(Boolean),
     draft: { cells: cells(draft.cells), locks: cells(draft.locks), sources: cells(draft.sources),
       relief: cells(filtered(draft.relief, ["from", "to", "shift"])),
+      operationalExceptions: filtered(draft.operationalExceptions, exceptionFields),
       leaveOverrides: cells(filtered(draft.leaveOverrides, ["original", "replacement"])),
       staffLocks: Object.fromEntries([...aliases].filter(([id]) => draft.staffLocks[id]).map(([, alias]) => [alias, true])),
       coverage: filtered(draft.coverage, coverageFields), demand: filtered(draft.demand, demandFields),
@@ -106,6 +108,14 @@ export function readDiagnosticBundle(text) {
     !table(draft.staffLocks, (k, v) => peopleSet.has(k) && typeof v === "boolean") ||
     !table(draft.coverage, (k, v) => settingKey(k, true) && (typeof v === "number" && scalar(v) || byFields(v, coverageFields))) ||
     !table(draft.demand, (k, v) => settingKey(k, false) && byFields(v, demandFields)) ||
+    !(draft.operationalExceptions === undefined || table(draft.operationalExceptions, (k, v) =>
+      byFields(v, exceptionFields, item => typeof item === "string" && item.length <= 220 || Number.isSafeInteger(item)) &&
+      groupSet.has(v.group) && dates.includes(v.date) &&
+      (v.field === "minWork" ? v.shift === "WORKING" : v.field === "maxOff" ? v.shift === "OFF" :
+        ["min", "max"].includes(v.field) && context.catalog.some(s => s.kind === "work" && s.id === v.shift)) &&
+      k === exceptionKey(v.group, v.date, v.shift, v.field) && [v.original, v.approved, v.actual].every(n => Number.isInteger(n) && n >= 0 && n <= 1000) &&
+      (v.field === "min" || v.field === "minWork" ? v.approved < v.original : v.approved > v.original) &&
+      v.approved === v.actual && typeof v.reason === "string" && typeof v.at === "string")) ||
     !byFields(draft.rules, ruleFields, (v, name) => name === "approvedOpeningOff" ?
       table(v, (id, date) => peopleSet.has(id) && date === dates[0]) : scalar(v)) || !["paired", "legacy"].includes(draft.rules.offPolicy) ||
     !bounded(draft.rules.maxRun, 31) || !bounded(draft.rules.rest, 120) ||

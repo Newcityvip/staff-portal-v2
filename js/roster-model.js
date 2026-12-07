@@ -44,7 +44,7 @@ export function seed() {
 }
 export const draftKey = (team, month) => team + "|" + month;
 export const newDraft = () => ({ cells: {}, locks: {}, staffLocks: {}, coverage: {}, demand: {}, preferences: {},
-  sources: {}, relief: {}, leaveOverrides: {}, leaveAudit: [],
+  sources: {}, relief: {}, operationalExceptions: {}, leaveOverrides: {}, leaveAudit: [],
   rules: { offPolicy: "paired", weeklyOff: 2, maxRun: 6, rest: 11, fair: true }, revision: 0 });
 export function draftFor(model, team, month) {
   const id = draftKey(team, month);
@@ -58,6 +58,7 @@ export function draftFor(model, team, month) {
     }
   }
   model.drafts[id].relief ??= {};
+  model.drafts[id].operationalExceptions ??= {};
   return model.drafts[id];
 }
 export function groupMatches(model, id, month) {
@@ -105,7 +106,15 @@ export function snapshot(context) {
     .filter(k => leave[k]).map(k => [k, leave[k]]));
   return structuredClone({ team, month, dates, people, groups, catalog, revision: draft.revision, cells: draft.cells,
     planning: { coverage: draft.coverage, demand: draft.demand || {}, rules: draft.rules, preferences: draft.preferences, leave: leaveForScope,
-      sources: draft.sources, relief: draft.relief || {}, leaveOverrides: draft.leaveOverrides, leaveAudit: draft.leaveAudit } });
+      sources: draft.sources, relief: draft.relief || {}, operationalExceptions: draft.operationalExceptions || {},
+      leaveOverrides: draft.leaveOverrides, leaveAudit: draft.leaveAudit } });
+}
+export const exceptionKey = (group, date, shift, field) => [group, date, shift, field].join("|");
+export function operationalLimit(context, group, date, shift, field, original) {
+  const item = context.draft.operationalExceptions?.[exceptionKey(group, date, shift, field)];
+  if (!item || !date.startsWith(context.month + "-") || item.original !== original ||
+      !Number.isInteger(item.approved) || item.approved < 0 || !Number.isInteger(original)) return original;
+  return field === "min" || field === "minWork" ? Math.min(original, item.approved) : Math.max(original, item.approved);
 }
 export const isManualLock = (context, id, date) => Boolean(context.draft.staffLocks[id] || context.draft.locks[key(id, date)]);
 export const importedLeave = (context, k) => context.approvedLeave?.[k] || context.leave[k] || context.draft.leaveOverrides?.[k]?.original;
@@ -163,9 +172,10 @@ export function resetRosterScope(draft, original, ids, dates, { whole = false, g
   for (const field of ["staffLocks", "preferences"]) restoreKeys(field, staff);
   draft.leaveAudit = [...draft.leaveAudit.filter(e => !keys.has(e.k)), ...structuredClone(original.leaveAudit.filter(e => keys.has(e.k)))]
     .sort((a, b) => a.at.localeCompare(b.at));
-  if (whole) for (const field of ["coverage", "demand", "rules"]) draft[field] = structuredClone(original[field]);
-  else if (group) for (const field of ["coverage", "demand"]) {
-    restoreKeys(field, new Set([...Object.keys(draft[field]), ...Object.keys(original[field])].filter(k => k.startsWith(group + "|"))));
+  if (whole) for (const field of ["coverage", "demand", "rules", "operationalExceptions"]) draft[field] = structuredClone(original[field] || {});
+  else if (group) for (const field of ["coverage", "demand", "operationalExceptions"]) {
+    draft[field] ??= {};
+    restoreKeys(field, new Set([...Object.keys(draft[field]), ...Object.keys(original[field] || {})].filter(k => k.startsWith(group + "|"))));
   }
 }
 export function clearRosterAssignments(context, draft, ids, mode, reason = "", at = "") {

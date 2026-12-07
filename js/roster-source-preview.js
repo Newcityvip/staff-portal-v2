@@ -13,6 +13,7 @@ const livePublishing = enabled && location.protocol === "https:" && liveConfig.r
 const draftKey = live ? liveDraftKey : fixtureDraftKey;
 let session, expiry, editor, handoff, reader, renewal, retryRenewalAt = 0;
 const sessionKey = "spv2.roster.tab-session.v2";
+const pendingDraftWrites = new Map();
 const workspace = (team, month) => team + "." + month;
 const post = (operation, data, signal) => fetch(liveConfig.rosterWorker + "/roster/v1/" + operation, {
   method: "POST", credentials: "omit", cache: "no-store", redirect: "error", signal,
@@ -41,6 +42,7 @@ async function paint(result) {
   let recovered, unreadable = false;
   try {
     if (vault && active.principal !== session.principal) throw new Error("Wrong draft principal");
+    if (vault) await pendingDraftWrites.get(active.principal);
     recovered = vault ? await vault.read(workspace(active.team, active.month)) : null;
     if (!recovered) recovered = JSON.parse(localStorage.getItem(draftKey(active.principal, active.team, active.month)));
   } catch { unreadable = true; }
@@ -86,14 +88,14 @@ async function paint(result) {
   $("source-review").hidden = false;
   return true;
 }
-async function refresh() {
-  if (!(live ? session : loopback) || !$("source-month").value) return;
-  const activeReader = reader;
+async function refresh(checkSession = true) {
+  if (!(live ? session?.expiresAt > Date.now() : loopback) || !$("source-month").value) return;
+  const activeReader = reader, active = session;
   const team = $("source-team").value, month = $("source-month").value;
   source = null; $("source-review").hidden = true;
   status("Loading roster source...");
   const result = await reader.refresh(team, month);
-  if (!result || activeReader !== reader) return;
+  if (!result || activeReader !== reader || live && (!active || active !== session || active.expiresAt <= Date.now())) return;
   if (result.state === "ready") {
     const allowed = result.source.teams;
     for (const option of $("source-team").options) option.disabled = !allowed.includes(option.value);
@@ -103,7 +105,15 @@ async function refresh() {
     if (session?.vault) session.vault.write("recent", { team, month }).catch(() => {});
   } else {
     if (live && result.state === "denied") {
-      forgetToken(); return endSession("Access denied or session expired. Sign in again from an approved network.");
+      if (!active.vault) {
+        forgetToken(); return endSession("Access denied or session expired. Sign in again from an approved network.");
+      }
+      // A source denial can refer to one team or one signed request, not the lease.
+      const restored = checkSession && await renew(active);
+      if (active !== session || activeReader !== reader || team !== $("source-team").value || month !== $("source-month").value) return;
+      if (restored) return refresh(false);
+      status("Roster source access could not be verified. Use Refresh Data to retry.");
+      return;
     }
     const failure = result.state === "denied" ? "Access denied or the fixture session expired. Reopen this preview to renew the fixture session." :
       result.state === "timeout" ? "Roster source timed out. Use Refresh Data to retry." : "Roster source unavailable. Use Refresh Data to retry.";
@@ -177,6 +187,7 @@ function showEditor(show) {
 function endSession(message) {
   session = source = local = editor = handoff = null;
   clearTimeout(expiry);
+  retryRenewalAt = 0;
   reader = makeReader();
   if ($("source-dialog").open) $("source-dialog").close("cancel");
   for (const id of ["source-editor", "source-staff", "source-schedule", "source-issues", "source-shifts"]) $(id).replaceChildren();
@@ -187,12 +198,27 @@ function endSession(message) {
   status(message);
 }
 const forgetToken = () => { try { sessionStorage.removeItem(sessionKey); } catch {} };
-function armExpiry() {
+function armExpiry(active = session) {
   clearTimeout(expiry);
-  expiry = setTimeout(() => {
-    if (session?.expiresAt > Date.now()) return armExpiry();
+  expiry = setTimeout(async () => {
+    if (session !== active) return;
+    if (active.expiresAt > Date.now()) return armExpiry(active);
+    const inFlight = renewal?.active === active && renewal.promise;
+    if (inFlight && active.absoluteExpiresAt > Date.now()) {
+      const elements = ["source-editor", "source-controls", "source-review", "resume-editor"].map($);
+      const hidden = elements.map(node => node.hidden);
+      for (const node of elements) node.hidden = true;
+      status("Checking roster session. Your local draft is kept.");
+      await inFlight;
+      if (session !== active) return;
+      if (active.expiresAt > Date.now()) {
+        elements.forEach((node, i) => { node.hidden = hidden[i]; });
+        status("Roster session verified.");
+        return;
+      }
+    }
     forgetToken(); endSession("Session expired. Sign in again to recover your saved draft.");
-  }, Math.min(86400000, Math.max(0, session.expiresAt - Date.now())));
+  }, Math.min(86400000, Math.max(0, active.expiresAt - Date.now())));
 }
 function setLease(data, token) {
   const options = [...$("source-team").options];
@@ -202,15 +228,23 @@ function setLease(data, token) {
   const durable = Boolean(data.draftKey);
   if (liveConfig.rosterContinuityEnabled && !durable) throw new Error("Roster continuity is unavailable");
   if (durable && (!Number.isSafeInteger(data.absoluteExpiresAt) || data.expiresAt > data.absoluteExpiresAt ||
+      session?.absoluteExpiresAt && session.absoluteExpiresAt !== data.absoluteExpiresAt ||
       session?.principal && session.principal !== data.principal)) throw new Error("Invalid roster lease");
+  if (handoff && !data.teams.includes(handoff.team)) {
+    forgetToken(); endSession("Roster access changed. Sign in again to recover your saved draft."); return false;
+  }
   const vault = durable ? session?.vault || draftVault(localStorage, data.principal, data.draftKey) : null;
-  session = { token, teams: data.teams, expiresAt: data.expiresAt, vault, principal: data.principal, refreshedAt: Date.now() };
+  const lease = { token, teams: data.teams, expiresAt: data.expiresAt, absoluteExpiresAt: data.absoluteExpiresAt,
+    vault, principal: data.principal, refreshedAt: Date.now() };
+  session = session?.token === token ? Object.assign(session, lease) : lease;
+  retryRenewalAt = 0;
   if (durable) try { sessionStorage.setItem(sessionKey, token); } catch {}
   for (const option of options) option.disabled = !data.teams.includes(option.value);
   if (!data.teams.includes($("source-team").value)) $("source-team").value = data.teams[0];
   $("roster-login").hidden = true;
   $("source-controls").hidden = $("roster-logout").hidden = false;
   armExpiry();
+  return true;
 }
 async function resumeWorkspace() {
   const active = session;
@@ -223,25 +257,49 @@ async function resumeWorkspace() {
   await refresh();
 }
 function renew(active = session) {
-  if (!active || renewal) return renewal;
+  if (!active || active !== session) return Promise.resolve(false);
+  if (renewal?.active === active) return renewal.promise;
+  if (active.absoluteExpiresAt <= Date.now()) return Promise.resolve(false);
   retryRenewalAt = Date.now() + 20000;
-  renewal = post("session", { action: "refresh" }, AbortSignal.timeout(12000)).then(async response => {
-    if (session !== active) return false;
-    if (response.status === 401 || response.status === 403) {
-      forgetToken(); endSession("Session ended. Sign in again to recover your saved draft."); return false;
+  const task = { active };
+  renewal = task;
+  task.promise = (async () => {
+    let rejected = false;
+    for (let attempt = 0; attempt < 2 && session === active && !(active.absoluteExpiresAt <= Date.now()); attempt++) {
+      try {
+        const response = await post("session", { action: "refresh" }, AbortSignal.timeout(12000));
+        if (session !== active) return false;
+        if (response.status === 401 || response.status === 403 && rejected) {
+          forgetToken(); endSession("Session ended. Sign in again to recover your saved draft."); return false;
+        }
+        // A 403 also covers the bridge signature window and nonce admission;
+        // a fresh request can distinguish a one-off rejection from denied access.
+        rejected = response.status === 403;
+        if (response.ok) {
+          const data = await response.json();
+          return session === active && setLease(data, active.token);
+        }
+        if (!rejected && response.status !== 429 && response.status < 500) return false;
+      } catch { rejected = false; }
+      if (attempt === 0 && session === active) await new Promise(resolve => setTimeout(resolve, 750));
     }
-    if (!response.ok) return false;
-    const data = await response.json();
-    if (session !== active) return false;
-    setLease(data, active.token); return true;
-  }).catch(() => false).finally(() => { renewal = null; });
-  return renewal;
+    return false;
+  })().finally(() => { if (renewal === task) renewal = null; });
+  return task.promise;
 }
 function recordActivity() {
   const now = Date.now();
   if (session?.vault && now - session.refreshedAt >= 240000 && now >= retryRenewalAt) renew();
 }
 for (const type of ["pointerdown", "keydown", "wheel"]) addEventListener(type, event => { if (event.isTrusted) recordActivity(); }, { passive: true });
+addEventListener("online", () => {
+  const active = session;
+  if (!active?.vault || !retryRenewalAt || active.expiresAt <= Date.now()) return;
+  if (renewal?.active !== active) return renew(active);
+  renewal.promise.then(ok => {
+    if (!ok && session === active && active.expiresAt > Date.now()) renew(active);
+  });
+});
 window.addEventListener("message", event => {
   if (!session || !editor || event.origin !== location.origin || event.source !== editor.contentWindow) return;
   if (event.data?.type === "roster-editor-ready") event.source.postMessage({ type: "roster-editor-model", handoff }, location.origin);
@@ -253,13 +311,18 @@ window.addEventListener("message", event => {
     if (principal !== session.principal || !session.teams.includes(team) || data?.revision !== revision) {
       port.postMessage({ ok: false }); port.close(); return;
     }
-    session.vault.write(workspace(team, month), data).then(() => {
+    const write = session.vault.write(workspace(team, month), data).then(() => {
       localStorage.removeItem(liveDraftKey(principal, team, month));
       port.postMessage({ ok: true, savedAt: Date.now() });
-    }).catch(() => port.postMessage({ ok: false })).finally(() => port.close());
+    }).catch(() => port.postMessage({ ok: false })).finally(() => {
+      if (pendingDraftWrites.get(principal) === write) pendingDraftWrites.delete(principal);
+      port.close();
+    });
+    pendingDraftWrites.set(principal, write);
   }
   if (event.data?.type === "roster-editor-config" && event.ports[0] && handoff.teamConfig && session.vault) {
     const port = event.ports[0], { revision, change, month } = event.data;
+    if (session.expiresAt <= Date.now()) { port.postMessage({ ok: false }); port.close(); return; }
     post("config", { team: handoff.team, month, revision, change }, AbortSignal.timeout(12000)).then(async response => {
       const data = await response.json();
       if (response.ok && data.ok === true && source?.team === handoff?.team) source.teamConfig = data.teamConfig;
@@ -326,7 +389,7 @@ if (live) {
       status("Restoring roster session...");
       const pending = session = { token };
       if (await renew(pending)) await resumeWorkspace();
-      else if (session === pending) endSession("Couldn't restore the session. Sign in again to recover your saved draft.");
+      else if (session === pending) endSession("Could not verify the roster session. Reload to retry, or sign in to recover your saved draft.");
     }
   }
 } else if (loopback) {

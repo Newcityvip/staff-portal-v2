@@ -109,9 +109,11 @@ const groupPairs = context => [...context.groups.map(g => [g.id, g.name]), ["una
 const groupLabel = (context, id) => id && (groupPairs(context).find(([value]) => value === id)?.[1] || "Unknown group");
 const editorValidation = context => {
   const issues = validate(context);
-  if (Object.keys(context.draft.operationalExceptions || {}).length) issues.errors.push(...disabledAssignments(context));
+  if (Object.keys(context.draft.operationalExceptions || {}).length) issues.errors.push(...disabledAssignments(context)
+    .map(issue => ({ ...issue, type: "disabled" })));
   return issues;
 };
+const csvDataIssue = issue => ["missing", "duplicate", "invalid", "leave", "lock"].includes(issue.type);
 const exportRecord = () => $("source").value === "draft" ? snapshot(current) : history.current.snapshots[Number($("source").value)];
 const updateExportGroups = () => {
   const source = $("source").value;
@@ -366,16 +368,20 @@ function render() {
   $("preview").disabled = false;
   $("preview").title = "Review the current draft; confirmation remains subject to validation";
   $("confirm").disabled = false;
-  $("confirm").title = issues.errors.length ? "Review blocking validation issues before " + (finalCsvMode ? "CSV export" : "publishing") : "";
+  $("confirm").title = finalCsvMode ? "Review roster warnings and verify CSV data" : issues.errors.length ? "Review blocking validation issues before publishing" : "";
   $("confirmation-blockers").hidden = preview || !issues.errors.length;
   const confirmationStatus = $("confirmation-status");
   confirmationStatus.hidden = !preview && !issues.errors.length;
-  confirmationStatus.textContent = issues.errors.length ? (finalCsvMode ? "CSV export" : "Publishing") + " blocked: " + issues.errors.length + " validation issues." :
+  const dataErrors = finalCsvMode ? issues.errors.filter(csvDataIssue).length : 0;
+  const schedulingIssues = issues.errors.length - dataErrors;
+  confirmationStatus.textContent = finalCsvMode ? `${dataErrors} known CSV data errors / ${schedulingIssues + issues.warnings.length} scheduling warnings to review.` :
+    issues.errors.length ? "Publishing blocked: " + issues.errors.length + " validation issues." :
     issues.warnings.length ? issues.warnings.length + " warnings to review. No blocking issues." : "No blocking issues.";
   const exceptionCount = Object.keys(current.draft.operationalExceptions || {}).length;
   if (exceptionCount) confirmationStatus.textContent += ` ${exceptionCount} recorded coverage exceptions. Review in confirmation.`;
   const blanks = issues.errors.filter(item => item.type === "missing").length;
-  $("validation-title").textContent = "Monthly validation / " + (issues.errors.length - blanks) + " blocking / " +
+  $("validation-title").textContent = finalCsvMode ? `Monthly validation / ${dataErrors - blanks} CSV data errors / ${blanks} unassigned / ` +
+    `${schedulingIssues + issues.warnings.length} scheduling warnings` : "Monthly validation / " + (issues.errors.length - blanks) + " blocking / " +
     blanks + " unassigned / " + issues.warnings.length + " warnings";
   $("issues").replaceChildren(validationSummary(issues));
   autoSave();
@@ -877,6 +883,24 @@ function rulesDialog() {
   ]);
 }
 
+function returnToRosterEditor() {
+  $("dialog").close();
+  preview = false;
+  group = "";
+  selected.clear();
+  anchor = "";
+}
+
+let savedSmartRevision;
+function applySmartAdjustments(edit) {
+  returnToRosterEditor();
+  editDraft(edit);
+  lastRecovery = history.current;
+  $("undo-recovery").hidden = false;
+  if (!autosave && saveDraft(false)) savedSmartRevision = history.current;
+  if (autosave || savedSmartRevision === history.current) notify("Adjustments applied. Review or edit the roster, then preview it again.");
+}
+
 function smartAdjustmentsDialog() {
   if (worker) return notify("Wait for the current generation to finish.");
   const revision = history.current, scope = [team, month];
@@ -917,8 +941,7 @@ function smartAdjustmentsDialog() {
         const verified = applyRequirementSelection(selection.trial, selection.selected, today, confirmed);
         if (!verified || editorValidation(verified.context).errors.length >= before.errors.length) return notify("Recalculate adjustments before approving.");
         const accepted = verified.context.draft;
-        preview = true;
-        editDraft(d => {
+        applySmartAdjustments(d => {
           if (candidate) {
             d.cells = accepted.cells;
             d.sources = accepted.sources;
@@ -926,9 +949,6 @@ function smartAdjustmentsDialog() {
           d.relief = accepted.relief;
           d.operationalExceptions = accepted.operationalExceptions;
         });
-        lastRecovery = history.current;
-        $("undo-recovery").hidden = false;
-        confirmDialog();
       }, { class: "primary", disabled: "" });
       const refresh = () => {
         const moves = relief.filter(entry => selectedDates.has(entry.date)).flatMap(entry => entry.moves);
@@ -983,7 +1003,7 @@ function smartAdjustmentsDialog() {
         ...(manual.length ? [make("h3", "Manual assignment changes require separate approval"),
           reportTable(["Staff", "Date", "Before", "After"], manual.map(c => [c.staff, c.date, c.old || "—", c.code || "—"])),
           row(label("I approve these exact manual changes", manualAck))] : []),
-        projection, row(apply, button("Back to Smart Adjustments", back)), panel
+        projection, row(apply, button("Back to Smart Adjustments", back), button("Back to Editor", () => { returnToRosterEditor(); render(); })), panel
       ]);
     };
     const explain = candidate => {
@@ -1016,15 +1036,11 @@ function smartAdjustmentsDialog() {
           if (!checked || checked.errors.length !== candidate.errors.length || checked.errors.length >= before.errors.length) {
             return notify("Adjustments no longer improve validation.");
           }
-          preview = true;
-          editDraft(d => {
+          applySmartAdjustments(d => {
             assignmentsFromGeneration(d, candidate.cells);
             for (const change of checked.changes.filter(c => c.manual && c.code)) d.sources[change.key] = "manual";
             d.demand = candidate.demand;
           });
-          lastRecovery = history.current;
-          $("undo-recovery").hidden = false;
-          confirmDialog();
         }, { class: "primary" });
         const manual = candidate.changes.filter(c => c.manual);
         if (manual.length) {
@@ -1040,7 +1056,7 @@ function smartAdjustmentsDialog() {
       if (after.errors.length || candidate?.exceptions.length) actions.append(button("Review Proposed Adjustments", () => reviewOperations(candidate, () => explain(candidate)), { class: "primary" }));
       if (manualPlan && candidate !== manualPlan) actions.append(button("Review alternative with manual changes", () => explain(manualPlan)));
       if (candidate && candidate === manualPlan) actions.append(button("Keep manual assignments", () => explain(plan)));
-      actions.append(button("Back to review", confirmDialog));
+      actions.append(button("Back to review", confirmDialog), button("Back to Editor", () => { returnToRosterEditor(); render(); }));
       openDialog("Smart Adjustments", [...content, actions]);
     };
     if (!plan || plan.exceptions.length) reviewOperations(plan, () => explain(plan));
@@ -1050,40 +1066,61 @@ function smartAdjustmentsDialog() {
 }
 
 const leaveReminder = "Please check the Future_Leave_Requests tab in the Staff Schedule & Leave Management spreadsheet and ensure all approved leave requests for the selected month are included in the roster.";
+const finalRosterAcknowledgment = "I have reviewed the remaining roster warnings and approve the current roster.";
+
+function advisorySection(title, items, expanded = false) {
+  if (!items.length) return [];
+  const details = make("details"), list = make("ul");
+  details.open = expanded;
+  list.append(...items.map(issue => make("li", issue.label)));
+  details.append(make("summary", `${title} (${items.length})`), list);
+  return [details];
+}
 
 function finalCsvDialog(issues) {
   const revision = history.current, scope = [team, month];
-  const acknowledgement = input("checkbox", ""), status = make("p", "", { role: "status" });
+  const acknowledgement = input("checkbox", ""), approve = input("checkbox", ""), status = make("p", "", { role: "status" });
+  const integrity = issues.errors.filter(csvDataIssue), operational = issues.errors.filter(issue => !csvDataIssue(issue));
   let file, exportError = "";
-  if (!issues.errors.length) {
+  if (!integrity.length) {
     try { file = scheduleCsv(current); }
     catch (error) { exportError = error.message; }
   }
-  const blockers = issues.errors.length + Number(Boolean(exportError));
+  const unassigned = integrity.filter(issue => issue.type === "missing").length;
+  const entries = current.people.length * current.dates.length;
+  const serious = operational.filter(issue => /\brest\b|consecutive work|working time|work streak/i.test(issue.label));
+  const advisory = operational.filter(issue => !serious.includes(issue));
+  const audit = operationalAudit(current);
+  const checked = () => Boolean(file && acknowledgement.checked && approve.checked);
   const dashboard = make("a", "Open Admin Dashboard", { href: "admin.html", target: "_blank", rel: "noopener" });
   dashboard.hidden = true;
   const download = button("Download Schedule CSV", () => {
-    if (!file || !acknowledgement.checked || revision !== history.current || team !== scope[0] || month !== scope[1]) return;
+    if (!checked() || revision !== history.current || team !== scope[0] || month !== scope[1]) return;
     try {
-      downloadScheduleCsv(file);
+      downloadScheduleCsv(scheduleCsv(current));
       status.textContent = "Schedule CSV downloaded successfully. Go to Admin Dashboard → Upload Schedule to upload the file to the main schedule database.";
       dashboard.hidden = false;
     } catch (error) { status.textContent = "Export failed: " + error.message; }
   }, { class: "primary", disabled: "" });
-  acknowledgement.onchange = () => { download.disabled = !file || !acknowledgement.checked; };
-  const reasons = validationSummary(issues, false);
-  if (blockers) for (const details of reasons.querySelectorAll("details")) details.open = true;
+  acknowledgement.onchange = approve.onchange = () => { download.disabled = !checked(); };
+  const warnings = operational.length + issues.warnings.length;
   openDialog("Final Roster Confirmation", [
-    make("p", `${team} · ${month} · Total staff: ${current.people.length} · Total roster entries: ${file?.count ?? current.people.length * current.dates.length}`),
-    make("p", `Blocking issues: ${blockers} · Non-blocking warnings: ${issues.warnings.length}`),
-    make("p", leaveReminder), row(label("I acknowledge the reminder", acknowledgement)),
-    row(download, button("Back to Editor", () => { $("dialog").close(); preview = false; render(); })),
-    status, dashboard,
+    make("p", `${team} · ${month} · Total staff: ${current.people.length} · Total roster entries: ${entries}`),
+    make("p", `Assigned: ${entries - unassigned}/${entries} · Unassigned: ${unassigned}`),
+    ...operationalAuditContent(current, audit, true),
+    make("p", `Unmet operational requirements: ${operational.length} · Total roster warnings: ${warnings}`),
+    make("p", file ? "CSV data integrity: Valid" : `CSV data integrity: Export blocked (${integrity.length + Number(Boolean(exportError))})`),
+    ...(file ? [] : advisorySection("CSV data integrity errors", integrity, true)),
     ...(exportError ? [make("p", exportError)] : []),
+    ...advisorySection("Rest and working-time warnings", serious, true),
+    ...advisorySection("Other unmet scheduling requirements", advisory),
+    ...advisorySection("Other roster warnings", issues.warnings),
+    make("p", leaveReminder), row(label("I acknowledge the reminder", acknowledgement)),
+    row(label(finalRosterAcknowledgment, approve)),
+    row(download, button("Back to Editor", () => { returnToRosterEditor(); render(); })),
+    status, dashboard,
     ...(!issues.errors.length ? [] : [row(button("Calculate Smart Adjustments", smartAdjustmentsDialog))]),
-    ...(Object.keys(current.draft.relief || {}).length ? [make("p", "Date-specific relief stays in the draft; schedule upload stores shifts, not temporary groups.")] : []),
-    ...operationalAuditContent(current),
-    reasons
+    ...(Object.keys(current.draft.relief || {}).length ? [make("p", "Date-specific relief stays in the draft; schedule upload stores shifts, not temporary groups.")] : [])
   ]);
 }
 
@@ -1273,9 +1310,10 @@ function reportTable(headers, values) {
   return wrapper;
 }
 
-function operationalAuditContent(context) {
-  if (!Object.keys(context.draft.operationalExceptions || {}).length) return [];
-  const { original, effective, reasons } = operationalAudit(context);
+function operationalAuditContent(context, audit, includeOriginal = false) {
+  if (!includeOriginal && !Object.keys(context.draft.operationalExceptions || {}).length) return [];
+  const { original, effective, reasons } = audit || operationalAudit(context);
+  if (!reasons.length) return [make("p", `Original minimum coverage: ${original.met}/${original.needed}.`)];
   const details = make("details");
   details.append(make("summary", `Approved coverage exceptions (${reasons.length})`),
     reportTable(["Group", "Date", "Shift", "Requirement", "Original", "Approved", "Actual now", "Reason", "Approved at", "Status"],
@@ -1342,10 +1380,12 @@ function coverageChangeTable(item) {
 let lastRecovery;
 function undoRecovery() {
   if (!lastRecovery || history.current !== lastRecovery) return notify("Use draft Undo for later changes first.");
+  const persistUndo = !autosave && history.current === savedSmartRevision;
   history.undo();
   lastRecovery = null;
   render();
   $("dialog").close();
+  if (persistUndo && !saveDraft(false)) return;
   notify("Restored the draft before recovery.");
 }
 
@@ -1994,18 +2034,20 @@ $("lock").onclick = () => {
 $("undo").onclick = () => { history.undo(); render(); };
 $("undo-recovery").onclick = undoRecovery;
 $("redo").onclick = () => { history.redo(); render(); };
-$("save").onclick = () => {
-  if (autosave) return autoSave(true);
+function saveDraft(announce = true) {
   try {
     if (fixture) {
       const sourceDraftKey = liveMode ? fixtureTools.liveDraftKey : fixtureTools.fixtureDraftKey;
       localStorage.setItem(sourceDraftKey(fixture.principal, team, month), JSON.stringify(draftRecord()));
     } else save(localStorage, history.current, team, month);
     saved = JSON.stringify({ model: history.current, team, month });
-    render(); notify("Draft saved in this browser.");
+    render();
+    if (announce) notify("Draft saved in this browser.");
+    return true;
   }
-  catch { notify("Draft could not be saved. Browser storage may be unavailable or full."); }
-};
+  catch { notify("Draft could not be saved. Browser storage may be unavailable or full."); return false; }
+}
+$("save").onclick = () => autosave ? autoSave(true) : saveDraft();
 $("preview").onclick = () => { preview = !preview; selected.clear(); anchor = ""; render(); };
 $("confirm").onclick = confirmDialog;
 $("confirmation-blockers").onclick = confirmDialog;

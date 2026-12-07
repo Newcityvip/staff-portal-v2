@@ -29,19 +29,28 @@ async function setup(t, options, width) {
   return { page, base, external, errors, reads };
 }
 
-test('live editor confirms the final CSV with acknowledgment and blocks an incomplete roster', async t => {
+test('live editor exports zero or 50+ warnings without Smart Adjustments and blocks invalid CSV data', async t => {
   const { page, base, external, errors } = await setup(t, {}, 1280);
-  const { seed, contextFor, key, weekday } = await import('../js/roster-model.js');
+  const { seed, contextFor, datesFor, draftFor, key, weekday } = await import('../js/roster-model.js');
   const model = seed(), team = 'Affiliate', month = '2027-01';
   model.people = model.people.filter(person => person.team === team).slice(0, 1);
+  model.leave = {};
   model.leaveOrigin = 'published';
   const current = contextFor(model, team, month), id = current.people[0].id;
-  for (const date of current.dates) current.draft.cells[key(id, date)] = [0, 6].includes(weekday(date)) ? 'OFF' : 'AM';
+  for (const period of ['2026-12', month, '2027-02']) for (const date of datesFor(period)) {
+    draftFor(model, team, period).cells[key(id, date)] = [0, 6].includes(weekday(date)) ? 'OFF' : 'AM';
+  }
   current.draft.cells[key(id, '2027-01-08')] = 'AL';
-  const missing = key(id, '2027-01-07');
-  const start = async blocked => {
+  const start = async variant => {
     const draft = structuredClone(model);
-    if (blocked) delete contextFor(draft, team, month).draft.cells[missing];
+    const data = contextFor(draft, team, month).draft;
+    if (variant === 'missing') delete data.cells[key(id, '2027-01-07')];
+    if (variant === 'duplicate') data.cells[key(id, '2027-01-07')] = ['AM', 'PM'];
+    if (variant === 'many') {
+      data.coverage['old|*|AM1'] = 1;
+      data.coverage['old|*|PM'] = 1;
+      data.cells[key(id, '2027-01-04')] = 'PM';
+    }
     await page.unroute(base + 'csv-test-host');
     await page.route(base + 'csv-test-host', route => route.fulfill({ contentType: 'text/html', body: `<script>
       window.addEventListener('message', event => {
@@ -55,13 +64,16 @@ test('live editor confirms the final CSV with acknowledgment and blocks an incom
     await frame.locator('#csv').click();
     return frame.getByRole('dialog', { name: 'Final Roster Confirmation' });
   };
-  const dialog = await start(false);
+  const approve = 'I have reviewed the remaining roster warnings and approve the current roster.';
+  const dialog = await start('valid');
   const button = dialog.getByRole('button', { name: 'Download Schedule CSV' });
   assert.equal(await dialog.getByRole('button', { name: /publish|simulated snapshot/i }).count(), 0);
   await dialog.getByText(/Total staff: 1.*Total roster entries: 31/).waitFor();
-  await dialog.getByText(/Blocking issues: 0.*Non-blocking warnings: [1-9]/).waitFor();
+  await dialog.getByText('Unmet operational requirements: 0 · Total roster warnings: 0').waitFor();
   assert.equal(await button.isDisabled(), true);
   await dialog.getByLabel('I acknowledge the reminder').check();
+  assert.equal(await button.isDisabled(), true);
+  await dialog.getByLabel(approve, { exact: true }).check();
   assert.equal(await button.isEnabled(), true);
   const [file] = await Promise.all([page.waitForEvent('download'), button.click()]);
   assert.equal(file.suggestedFilename(), 'Affiliate_Roster_2027-01.csv');
@@ -71,9 +83,21 @@ test('live editor confirms the final CSV with acknowledgment and blocks an incom
   await dialog.getByText(/Schedule CSV downloaded successfully/).waitFor();
   assert.equal(await dialog.getByRole('link', { name: 'Open Admin Dashboard' }).getAttribute('href'), 'admin.html');
 
-  const blocked = await start(true);
-  await blocked.getByLabel('I acknowledge the reminder').check();
-  assert.equal(await blocked.getByRole('button', { name: 'Download Schedule CSV' }).isDisabled(), true);
+  const many = await start('many');
+  const warnings = await many.getByText(/Total roster warnings:/).textContent();
+  assert.ok(Number(warnings.match(/Total roster warnings: (\d+)/)[1]) >= 50);
+  assert.ok(await many.locator('details[open]').getByText('Insufficient rest between shifts', { exact: false }).isVisible());
+  await many.getByLabel(approve, { exact: true }).check();
+  assert.equal(await many.getByRole('button', { name: 'Download Schedule CSV' }).isDisabled(), true);
+  await many.getByLabel('I acknowledge the reminder').check();
+  await Promise.all([page.waitForEvent('download'), many.getByRole('button', { name: 'Download Schedule CSV' }).click()]);
+  for (const issue of ['missing', 'duplicate']) {
+    const blocked = await start(issue);
+    await blocked.getByLabel('I acknowledge the reminder').check();
+    await blocked.getByLabel(approve, { exact: true }).check();
+    await blocked.getByText(/CSV data integrity: Export blocked/).waitFor();
+    assert.equal(await blocked.getByRole('button', { name: 'Download Schedule CSV' }).isDisabled(), true);
+  }
   assert.deepEqual(external, []);
   assert.deepEqual(errors, []);
 });

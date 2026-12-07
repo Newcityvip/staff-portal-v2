@@ -269,7 +269,7 @@ window.addEventListener("message", event => {
   if (event.data?.type === "roster-editor-publish" && event.ports[0]) {
     const port = event.ports[0], data = event.data.body;
     if (!livePublishing || data?.team !== handoff.team || data.month !== handoff.month ||
-      !["preview", "commit", "status", "recover"].includes(data.action)) {
+      !["review", "approve", "preview", "commit", "status", "recover"].includes(data.action)) {
       port.postMessage({ ok: false, message: "Publishing is disabled or outside the approved scope." });
       port.close();
       return;

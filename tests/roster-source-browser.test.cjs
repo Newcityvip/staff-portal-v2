@@ -63,7 +63,8 @@ test('December Affiliate Balanced preview exposes confirmation above the fold wi
   await page.getByRole('button', { name: 'Open Published Copy' }).click();
   const dialog = page.getByRole('dialog');
   await page.getByRole('button', { name: 'View blocking reasons' }).click();
-  await dialog.getByRole('heading', { name: 'Confirmation blocked' }).waitFor();
+  await dialog.getByRole('heading', { name: 'Review confirmation' }).waitFor();
+  await dialog.getByText(/Publishing is blocked/).waitFor();
   await dialog.getByText(/Roster Fixture 1.*2026-12-02/).first().waitFor();
   assert.equal(await dialog.getByRole('button', { name: /publish/i }).count(), 0);
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
@@ -117,6 +118,8 @@ test('Chrome recovers a lost post-write response once and hides recovery on the 
   });
   await page.goto(base + 'admin-roster-source.html?team=Affiliate&month=2026-12');
   await page.getByRole('button', { name: 'Open Published Copy' }).click();
+  await page.getByText(/Fixture source \/ Simulated publishing enabled/).waitFor();
+  await page.locator('#matrix [data-person]').first().waitFor();
   await page.selectOption('#generation', 'balanced');
   await page.click('#generate');
   await page.getByRole('button', { name: 'Apply candidate', exact: true }).click();
@@ -302,6 +305,7 @@ for (const partial of [false, true]) {
     await dialog.getByRole('cell', { name: 'OLD Brands', exact: true }).waitFor();
     await dialog.getByRole('button', { name: 'Generate Baseline & Review' }).click();
     await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+    await dialog.getByText('Review Suggestions', { exact: true }).click();
     assert.equal(await dialog.getByRole('button', { name: 'Test Staff Allocation' }).isDisabled(), true);
     assert.doesNotMatch(await dialog.textContent(), /Lowers the required staffing/);
     if (partial) {
@@ -318,6 +322,7 @@ for (const partial of [false, true]) {
       await page.click('#generate');
       await dialog.getByRole('button', { name: 'Generate Baseline & Review' }).click();
       await dialog.getByRole('button', { name: 'Review monthly candidates' }).click();
+      await dialog.getByText('Review Suggestions', { exact: true }).click();
       await dialog.getByLabel('Roster Fixture 1 (TEST-A-1)', { exact: true }).selectOption('old');
     } else await dialog.getByRole('button', { name: 'Suggest Coordinated Allocation' }).click();
     await dialog.getByRole('button', { name: 'Test Staff Allocation' }).click();
@@ -336,8 +341,12 @@ for (const partial of [false, true]) {
     assert.equal(await page.locator('[data-person]').count(), partial ? 1 : 5);
     await page.selectOption('#group', '');
     if (partial) {
-      assert.equal(await page.locator('#preview').isDisabled(), true);
-      assert.equal(await page.locator('#confirm').isVisible(), false);
+      await page.click('#preview');
+      await page.click('#confirm');
+      await dialog.getByText(/Publishing is blocked/).waitFor();
+      assert.equal(await dialog.getByRole('button', { name: /publish|save simulated snapshot/i }).count(), 0);
+      await dialog.getByRole('button', { name: 'Close dialog' }).click();
+      await page.click('#preview');
     } else {
       await page.click('#preview');
       await page.click('#confirm');

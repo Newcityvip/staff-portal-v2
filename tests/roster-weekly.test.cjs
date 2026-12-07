@@ -163,6 +163,19 @@ test('a permitted Sunday shift change requires Monday and Tuesday OFF in the nex
   assert.ok(validate(ctx).errors.some(i => /Shift transition is not allowed.*2026-12-06/.test(i.label)));
 });
 
+test('Affiliate resumes the same monthly primary after OFF and rejects rotating it', async () => {
+  const { key, weekday } = await m, { validate } = await g;
+  const ctx = await single(), id = ctx.people[0].id;
+  ctx.leave = {};
+  for (const date of ctx.dates) {
+    const day = weekday(date);
+    ctx.draft.cells[key(id, date)] = day === 4 || day === 5 ? 'OFF' : day === 3 ? 'PM1' : 'PM';
+  }
+  assert.deepEqual(validate(ctx).errors, []);
+  ctx.draft.cells[key(id, '2026-12-05')] = 'PM1'; // First work after the pair.
+  assert.ok(validate(ctx).errors.some(e => e.cell === key(id, '2026-12-05') && /Shift transition/.test(e.label)));
+});
+
 test('known next-month OFF or rest conflict blocks generation', async () => {
   const { key } = await m;
   const { generate, validate } = await g;

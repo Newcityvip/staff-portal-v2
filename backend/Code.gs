@@ -67,9 +67,11 @@ function doPost(e) {
         result = getScheduleList(body);
         break;
       case "upload_schedule_csv":
+        if (rosterLegacySchedulePaused()) return jsonOut({ ok: false, message: "Schedule updates are temporarily paused for roster publishing." });
         result = uploadScheduleCsv(body);
         break;
       case "update_single_staff_schedule":
+        if (rosterLegacySchedulePaused()) return jsonOut({ ok: false, message: "Schedule updates are temporarily paused for roster publishing." });
         result = updateSingleStaffSchedule(body);
         break;
       case "get_attendance_logs":
@@ -3780,7 +3782,7 @@ function rosterReadV1(envelope) {
     if (!payload || !["snapshot", "login", "publish", "session", "config"].includes(payload.operation) ||
       (!["publish", "config"].includes(payload.operation) && envelope.payload.length > 4096) ||
       (payload.operation === "config" && envelope.payload.length > 16384)) return rosterReply(403);
-    if (payload.operation === "publish" && !["preview", "commit", "status", "recover"].includes(payload.action)) return rosterReply(403);
+    if (payload.operation === "publish" && !["review", "approve", "preview", "commit", "status", "recover"].includes(payload.action)) return rosterReply(403);
     if (!rosterSheetValues(SHEETS.IP).slice(1).some(function (row) {
       return clean(row[1]) === envelope.ip && safeUpper(row[3]) === "ACTIVE";
     })) return rosterReply(403);

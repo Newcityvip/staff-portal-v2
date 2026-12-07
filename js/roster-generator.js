@@ -741,7 +741,7 @@ function generateMonthly(context, options, progress, check = diagnose(context, o
   const result = { status: feasible ? "feasible" : confirmed ? "infeasible" : "timeout",
     feasibility: feasible ? "Confirmed feasible" : confirmed ? "Disproven under current settings" : "Unknown (no valid plan found)",
     reason: feasible ? "" : "The monthly optimizer found no fully valid plan under the current settings.", candidates, issues, suggestions: [] };
-  if (options.trial || feasible || !candidates.length) return result;
+  if (options.trial || options.reviewOnly || feasible || !candidates.length) return result;
   if (staffingPreflight(context, options).empty.length) return result;
   const best = candidates[0];
   const run = item => {
@@ -1103,7 +1103,14 @@ function generateSequentialCandidates(context, options, progress) {
 
 if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope) {
   self.onmessage = ({ data }) => {
-    try { self.postMessage(generateCandidates(data.context, data.options, progress => self.postMessage({ progress }))); }
+    try {
+      const progress = update => self.postMessage({ progress: update });
+      if (data.mode === "smart-adjustments") {
+        import("./roster-smart-fixes.js").then(({ optimizeAdjustments }) =>
+          self.postMessage(optimizeAdjustments(data.context, data.options, progress)))
+          .catch(error => self.postMessage({ status: "error", reason: error.message }));
+      } else self.postMessage(generateCandidates(data.context, data.options, progress));
+    }
     catch (error) { self.postMessage({ status: "error", reason: error.message }); }
   };
 }

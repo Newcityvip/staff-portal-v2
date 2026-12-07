@@ -1,4 +1,4 @@
-import { smartFixes, suggestOffCapCorrections } from "./roster-smart-fixes.js";
+import { adjustmentPlan } from "./roster-smart-fixes.js";
 import { assignCell, assignmentSource, assignmentsFromGeneration, clearRosterAssignments, contextFor,
   createHistory, datesFor, draftFor, groupOf, importedLeave, isLocked, isManualLock, key, overrideApprovedLeave, previousPattern,
   resetRosterScope, restore, save, snapshot, totals, transferMany, weekday, weekdays } from "./roster-model.js";
@@ -868,53 +868,85 @@ function rulesDialog() {
 }
 
 function smartAdjustmentsDialog() {
+  if (worker) return notify("Wait for the current generation to finish.");
   const revision = history.current, scope = [team, month];
-  const status = make("p", "Calculating safe assignment changes…", { role: "status" });
-  openDialog("Smart Adjustments", [status]);
-  setTimeout(() => {
-    if (!status.isConnected || !$('dialog').open) return;
-    try {
-      const result = smartFixes(current);
-      const caps = suggestOffCapCorrections(current, result.cells);
-      const rules = { ...current.draft.rules, approvedOpeningOff: { ...current.draft.rules.approvedOpeningOff } };
-      const boundaryChanges = [];
-      const base = { ...current, draft: { ...current.draft, demand: caps.demand, rules } };
-      for (const issue of validate(base, result.cells).errors) {
-        if (issue.type !== "boundary" || !issue.label.endsWith("no OFF pair fits the starting calendar week.")) continue;
-        const id = issue.cell.split("|")[0];
-        const before = validate(base, result.cells).errors.length;
-        rules.approvedOpeningOff[id] = current.dates[0];
-        if (validate(base, result.cells).errors.length < before) boundaryChanges.push(issue.label);
-        else delete rules.approvedOpeningOff[id];
+  const timeZone = team === "CSP" ? "Asia/Manila" : "Asia/Colombo";
+  const stamp = new Intl.DateTimeFormat("en", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts();
+  const today = liveMode ? ["year", "month", "day"].map(type => stamp.find(part => part.type === type).value).join("-") : "";
+  const status = make("p", "Checking whole-month plans with current rules…", { role: "status" });
+  const job = new Worker(new URL("./roster-generator.js", import.meta.url), { type: "module" });
+  worker = job;
+  const stop = () => { job.terminate(); if (worker === job) worker = null; };
+  const active = () => revision === history.current && team === scope[0] && month === scope[1];
+  $("dialog").addEventListener("close", stop, { once: true });
+  openDialog("Smart Adjustments", [status, button("Cancel", () => { stop(); confirmDialog(); })]);
+  job.onerror = () => { stop(); status.textContent = "Monthly optimization unavailable. Your draft was not changed."; };
+  job.onmessage = ({ data }) => {
+    if (worker !== job || !status.isConnected || !$("dialog").open) return stop();
+    if (data.progress) { status.textContent = "Optimizing monthly patterns: " + (data.progress.profile || "checking coverage"); return; }
+    stop();
+    if (data.status === "error") { status.textContent = "Monthly optimization failed. Your draft was not changed."; return; }
+    if (!active()) return notify("Draft changed. Recalculate adjustments.");
+    const { before, plan, manualPlan, confirmed } = data;
+    const explain = candidate => {
+      const after = candidate || before;
+      const content = [make("p", `Blocking issues: ${before.errors.length} → ${after.errors.length}. Warnings: ${before.warnings.length} → ${after.warnings.length}.`),
+        make("p", `Assignments: ${after.metrics.assigned}/${after.metrics.expected}. Minimum coverage: ${before.metrics.met}/${before.metrics.needed} → ${after.metrics.met}/${after.metrics.needed}.`),
+        make("p", `${new Set(after.changes.map(c => c.key.split("|")[0])).size} staff affected; ${after.changes.filter(c => !c.off).length} shift changes; ${after.changes.filter(c => c.off).length} OFF-day changes; ${after.protectedCount} protected assignments preserved.`)];
+      if (!candidate) content.push(make("p", "No safe improvement found after bounded monthly search. The unchanged draft is shown below."));
+      if (after.errors.length) content.push(make("p", confirmed.length ? "Confirmed conflicts are listed separately from remaining search results." :
+        "Remaining blockers in the best tested plan do not prove impossibility."), validationSummary(after));
+      if (confirmed.length && after.errors.length) {
+        const evidence = make("details");
+        evidence.append(make("summary", "Confirmed conflicts in the original settings"), ...confirmed.map(i =>
+          make("p", [i.group, i.staff, i.date, i.end, i.shift, i.reason, i.current, i.available, i.action].filter(Boolean).join(" / "))));
+        content.push(evidence);
       }
-      caps.after = validate(base, result.cells).errors.length;
-      const guard = () => revision === history.current && team === scope[0] && month === scope[1];
-      const apply = () => {
-        if (!guard()) return notify("Draft changed. Recalculate adjustments.");
-        const trial = { ...current, draft: { ...current.draft, demand: caps.demand, rules } };
-        const checked = validate(trial, result.cells);
-        if (checked.errors.length !== caps.after || caps.after >= result.before) return notify("Adjustments no longer improve validation.");
-        $('dialog').close(); preview = false;
-        editDraft(d => { assignmentsFromGeneration(d, result.cells); d.demand = caps.demand; d.rules = rules; });
-        lastRecovery = history.current;
-        $('undo-recovery').hidden = false;
-        confirmDialog();
-      };
-      openDialog("Smart Adjustments", [
-        make("p", `Blocking issues: ${result.before} → ${caps.after}. Proposed date-specific OFF cap changes require your approval. Protected assignments remain unchanged.`),
-        ...result.steps.map(step => {
-          const details = make("details");
-          details.append(make("summary", `${step.person}: ${step.changes.length} changes (${step.before} → ${step.after} issues)`),
-            reportTable(["Date", "Before", "After"], step.changes.map(c => [c.date, c.old || "—", c.code])));
-          return details;
-        }),
-        ...(caps.changes.length ? [make("h3", "Proposed date-specific OFF cap exceptions"), reportTable(["Group", "Date", "Current cap", "Proposed cap"], caps.changes.map(c => [c.group, c.date, c.old, c.code]))] : []),
-        ...(boundaryChanges.length ? [make("h3", "Opening-week exception (December 28–January 3)"), ...boundaryChanges.map(label => make("p", label + " Approve this week only; assignments remain unchanged."))] : []),
-        ...(!result.steps.length && !caps.changes.length && !boundaryChanges.length ? [make("p", "No safe improvement found. Existing assignments remain unchanged.")] : []),
-        row(...(caps.after < result.before ? [button("Approve & Apply", apply, { class: "primary" })] : []), button("Back to review", confirmDialog))
-      ]);
-    } catch (error) { status.textContent = "Adjustment calculation failed: " + error.message; }
-  }, 30);
+      if (candidate?.exceptions.length) content.push(make("h3", "Proposed date-specific OFF cap exceptions"),
+        reportTable(["Group", "Date", "Current cap", "Proposed cap", "Reason"], candidate.exceptions.map(c => [c.group, c.date, c.old, c.code, c.reason])));
+      if (candidate?.changes.length) {
+        const changes = make("details");
+        changes.append(make("summary", "Review assignment changes"), reportTable(["Staff", "Date", "Before", "After"],
+          candidate.changes.filter(c => !c.manual).map(c => [c.staff, c.date, c.old || "—", c.code || "—"])));
+        content.push(changes);
+      }
+      const actions = row();
+      if (candidate) {
+        const apply = button("Approve & Apply All", () => {
+          if (!active()) return notify("Draft changed. Recalculate adjustments.");
+          const checked = adjustmentPlan(current, candidate.cells, { today, demand: candidate.demand });
+          if (!checked || checked.errors.length !== candidate.errors.length || checked.errors.length >= before.errors.length) {
+            return notify("Adjustments no longer improve validation.");
+          }
+          preview = true;
+          editDraft(d => {
+            assignmentsFromGeneration(d, candidate.cells);
+            for (const change of checked.changes.filter(c => c.manual && c.code)) d.sources[change.key] = "manual";
+            d.demand = candidate.demand;
+          });
+          lastRecovery = history.current;
+          $("undo-recovery").hidden = false;
+          confirmDialog();
+        }, { class: "primary" });
+        const manual = candidate.changes.filter(c => c.manual);
+        if (manual.length) {
+          const ack = input("checkbox", "");
+          apply.disabled = true;
+          ack.onchange = () => { apply.disabled = !ack.checked; };
+          content.push(make("h3", "Manual assignment changes require separate approval"),
+            reportTable(["Staff", "Date", "Before", "After"], manual.map(c => [c.staff, c.date, c.old || "—", c.code || "—"])),
+            row(label("I approve these exact manual changes", ack)));
+        }
+        actions.append(apply);
+      }
+      if (manualPlan && candidate !== manualPlan) actions.append(button("Review alternative with manual changes", () => explain(manualPlan)));
+      if (candidate && candidate === manualPlan) actions.append(button("Keep manual assignments", () => explain(plan)));
+      actions.append(button("Back to review", confirmDialog));
+      openDialog("Smart Adjustments", [...content, actions]);
+    };
+    explain(plan);
+  };
+  job.postMessage({ mode: "smart-adjustments", context: current, options: { today, strategy: $("generation").value } });
 }
 
 const leaveReminder = "Please check the Future_Leave_Requests tab in the Staff Schedule & Leave Management spreadsheet and ensure all approved leave requests for the selected month are included in the roster.";

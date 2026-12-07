@@ -566,7 +566,13 @@ test('generated draft reviews and approves a dated OFF-cap exception before simu
     await page.locator('#confirm').click();
     await dialog.getByRole('button', { name: 'Calculate Smart Adjustments' }).click();
     await dialog.getByRole('row', { name: /OLD Brands.*2026-12-12.*0.*1/ }).waitFor();
-    await dialog.getByRole('button', { name: 'Approve & Apply' }).click();
+    await dialog.getByRole('button', { name: 'Approve & Apply All' }).click();
+    await dialog.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('#undo-recovery').click();
+    await page.getByText('Restored the draft before recovery.').waitFor();
+    await page.locator('#confirm').click();
+    await dialog.getByRole('button', { name: 'Calculate Smart Adjustments' }).click();
+    await dialog.getByRole('button', { name: 'Approve & Apply All' }).click();
     await dialog.getByLabel('I acknowledge the reminder').check();
     assert.equal(await dialog.getByRole('button', { name: 'Save simulated snapshot' }).isEnabled(), true);
     await dialog.getByRole('button', { name: 'Save simulated snapshot' }).click();
